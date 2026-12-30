@@ -2,22 +2,8 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { LicenseDetails, SignalItem, AppConfig } from '../types.ts';
 
-const BUILT_IN_KEYS_SYNC: LicenseDetails[] = [
-  {
-    id: 'lic_king_crown_001',
-    license_key: 'FRK-VIP-LIFETIME-KING',
-    full_name: 'Waqas King (VIP Master)',
-    phone: '+966554573612',
-    email: 'codewithwaqas.dev@gmail.com',
-    amount: 'VIP Crown Sponsor',
-    status: 'approved',
-    duration_label: 'Lifetime',
-    expires_at: null,
-    lifetime: true,
-    max_devices: 10,
-    license_devices: [],
-  },
-];
+// Built-in license keys removed: license validity is decided by the server only.
+const BUILT_IN_KEYS_SYNC: LicenseDetails[] = [];
 
 interface BotContextType {
   currentRoute: string;

@@ -22,7 +22,7 @@ export interface SignalItem {
   market: string;
   timer: string;
   mode: 'live' | 'future';
-  direction: 'BUY' | 'SELL';
+  direction: 'BUY' | 'SELL' | 'NO_TRADE';
   entry: string;
   expiry: string;
   accuracy?: string;
@@ -35,6 +35,10 @@ export interface SignalItem {
   maVote?: string;
   volatility?: string;
   confidence?: string;
+  setup?: string;
+  backtest?: string;
+  reasons?: string[];
+  source?: string;
 }
 
 export interface AppConfig {

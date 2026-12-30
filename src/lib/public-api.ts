@@ -87,8 +87,9 @@ interface MarketCandle {
 function aggregateCandles(
   candles: MarketCandle[],
   config: CandleIntervalConfig,
+  limit = 48,
 ): MarketCandle[] {
-  if (config.factor === 1) return candles.slice(-48);
+  if (config.factor === 1) return candles.slice(-limit);
 
   const grouped = new Map<number, MarketCandle[]>();
   for (const candle of candles) {
@@ -109,7 +110,7 @@ function aggregateCandles(
 
   return [...grouped.entries()]
     .sort(([left], [right]) => left - right)
-    .slice(-48)
+    .slice(-limit)
     .map(([bucket, values]) => {
       const first = values[0];
       const last = values.at(-1);
@@ -142,6 +143,8 @@ async function getMarketCandles(request: Request) {
   const url = new URL(request.url);
   const symbol = url.searchParams.get("symbol") ?? "";
   const interval = url.searchParams.get("interval") ?? "";
+  // Backtest needs more history; cap at 300 to protect provider quota.
+  const limit = Math.min(300, Math.max(10, Number(url.searchParams.get("limit")) || 48));
 
   const intervalConfig = CANDLE_INTERVALS[interval];
   if (!CURRENCY_PAIRS.includes(symbol) || !intervalConfig) {
@@ -153,16 +156,16 @@ async function getMarketCandles(request: Request) {
     return json({ ok: false, error: "Twelve Data API key is not configured on the server." }, 503);
   }
 
-  const cacheKey = `${symbol}:${interval}`;
+  const cacheKey = `${symbol}:${interval}:${limit}`;
   const cached = candleCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    return json({ ok: true, symbol, interval, candles: cached.candles });
+    return json({ ok: true, symbol, interval, source: "Twelve Data", candles: cached.candles });
   }
 
   const providerUrl = new URL("https://api.twelvedata.com/time_series");
   providerUrl.searchParams.set("symbol", symbol);
   providerUrl.searchParams.set("interval", intervalConfig.providerInterval);
-  providerUrl.searchParams.set("outputsize", String(Math.min(5000, 48 * intervalConfig.factor)));
+  providerUrl.searchParams.set("outputsize", String(Math.min(5000, limit * intervalConfig.factor)));
   providerUrl.searchParams.set("timezone", "UTC");
   providerUrl.searchParams.set("apikey", apiKey);
 
@@ -208,7 +211,7 @@ async function getMarketCandles(request: Request) {
       )
       .reverse();
 
-    const chartCandles = aggregateCandles(candles, intervalConfig);
+    const chartCandles = aggregateCandles(candles, intervalConfig, limit);
     if (chartCandles.length === 0) {
       return json({ ok: false, error: "No forex candles are available for this pair." }, 502);
     }
@@ -219,7 +222,7 @@ async function getMarketCandles(request: Request) {
       if (oldestKey) candleCache.delete(oldestKey);
     }
 
-    return json({ ok: true, symbol, interval, candles: chartCandles });
+    return json({ ok: true, symbol, interval, source: "Twelve Data", candles: chartCandles });
   } catch {
     return json({ ok: false, error: "Unable to reach the market data provider." }, 502);
   }

@@ -10,10 +10,11 @@ import {
   formatTime,
 } from '../constants.ts';
 import { SignalItem } from '../types.ts';
+import { parseTimerDurationMs, playSignalCatchNotification } from '../utils/marketSimulator.ts';
 import {
-  generateOptimizedSignal,
-  playSignalCatchNotification,
-} from '../utils/marketSimulator.ts';
+  analyzeCandles, backtestRule, checkRisk, closedCandlesOnly, loadRiskDay,
+  loadRiskSettings, nextEntryTime, notifyAlert, saveRiskDay,
+} from '../utils/traderTools.ts';
 import {
   Zap,
   Clock,
@@ -54,7 +55,7 @@ const SCAN_STEPS: ScanStepItem[] = [
   { title: 'Analyzing Price Action', icon: BarChart3 },
   { title: 'Checking Market Trends', icon: TrendingUp },
   { title: 'Detecting Patterns', icon: Share2 },
-  { title: 'Calculating Accuracy', icon: Percent },
+  { title: 'Backtesting Setups', icon: Percent },
   { title: 'Finalizing Signal', icon: Target },
 ];
 
@@ -149,41 +150,84 @@ export const DashboardView: React.FC = () => {
     }
   };
 
-  // Signal generation sequence
+  // Signal generation: real closed candles -> setup + indicators + backtest.
+  // No fabricated signal: if market data is unavailable, show an error.
   useEffect(() => {
     if (stage !== 'loading') return;
-
+    let cancelled = false;
     setScanStepIndex(0);
-    setCountdown(6);
-
-    const timerInterval = window.setInterval(() => {
-      setCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-
     const stepInterval = window.setInterval(() => {
       setScanStepIndex((prev) => (prev < SCAN_STEPS.length - 1 ? prev + 1 : prev));
-    }, 1000);
+    }, 450);
 
-    const finishTimeout = window.setTimeout(() => {
-      const newSig = generateOptimizedSignal({
-        pair: selectedPair,
-        market: marketType,
-        timer,
-        mode,
-        futureEntryTime,
-      });
-      setActiveSignal(newSig);
-      setRecordedOutcome(null);
-      addSignal(newSig);
-      playSignalCatchNotification();
-      setStage('result');
-    }, 6000);
-
-    return () => {
-      window.clearInterval(timerInterval);
-      window.clearInterval(stepInterval);
-      window.clearTimeout(finishTimeout);
-    };
+    (async () => {
+      try {
+        const cleanPair = selectedPair.replace(/\s*\(OTC\)/i, '').trim();
+        const res = await fetch(
+          `/api/public/market/candles?symbol=${encodeURIComponent(cleanPair)}&interval=1m&limit=300`,
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok || !Array.isArray(data.candles)) {
+          throw new Error(data.error || 'Market data unavailable. No signal generated.');
+        }
+        const closed = closedCandlesOnly(data.candles, Date.now());
+        if (closed.length < 60) {
+          throw new Error('Not enough closed candles (market may be closed). No signal generated.');
+        }
+        const lastTime = new Date(`${closed[closed.length - 1].datetime.replace(' ', 'T')}Z`).getTime();
+        if (Date.now() - lastTime > 5 * 60000 && marketType === 'Live Markets') {
+          throw new Error('Market data is stale (market closed?). No signal generated.');
+        }
+        const analysis = analyzeCandles(closed);
+        const durationMs = parseTimerDurationMs(timer);
+        const bt = backtestRule(closed, Math.max(1, Math.ceil(durationMs / 60000)));
+        const entryMs = mode === 'future' && futureEntryTime
+          ? new Date(futureEntryTime).getTime()
+          : nextEntryTime(Date.now()).entryMs;
+        const decimals = cleanPair.includes('JPY') ? 3 : 5;
+        const newSig: SignalItem = {
+          id: `FRK-${entryMs.toString(36).toUpperCase()}`,
+          pair: selectedPair, market: marketType, timer, mode,
+          direction: analysis.direction,
+          entry: new Date(entryMs).toISOString(),
+          expiry: new Date(entryMs + durationMs).toISOString(),
+          accuracy: `${analysis.confidence}%`,
+          strength: analysis.setup.replace(/_/g, ' '),
+          strikePrice: analysis.lastClose.toFixed(decimals),
+          payout: 'Check Quotex',
+          rsi: analysis.rsi.toFixed(1),
+          macd: analysis.macd.toFixed(5),
+          stoch: `%K ${analysis.stochK.toFixed(1)}`,
+          maVote: analysis.maVote,
+          confidence: `${analysis.confidence}%`,
+          setup: analysis.setup.replace(/_/g, ' '),
+          backtest: bt.occurrences > 0
+            ? `${bt.wins}W/${bt.losses}L of ${bt.occurrences} similar setups${bt.winRate !== null ? ` (${bt.winRate}% historical)` : ''} — ${bt.verdict}`
+            : bt.verdict,
+          reasons: analysis.reasons,
+          source: marketType === 'OTC Markets'
+            ? `${data.source || 'Market data'} underlying pair (not exact Quotex OTC price)`
+            : `${data.source || 'Market data'} live market`,
+        };
+        if (cancelled) return;
+        const day = loadRiskDay();
+        day.signalsToday += 1;
+        saveRiskDay(day);
+        setActiveSignal(newSig);
+        setRecordedOutcome(null);
+        if (newSig.direction !== 'NO_TRADE') addSignal(newSig);
+        playSignalCatchNotification();
+        notifyAlert('FR-KING signal ready', `${newSig.pair} ${newSig.direction} — entry ${formatTime(newSig.entry)}`);
+        setStage('result');
+      } catch (err) {
+        if (cancelled) return;
+        setErrorMsg(err instanceof Error ? err.message : 'Market data unavailable. No signal generated.');
+        setStage('idle');
+      } finally {
+        window.clearInterval(stepInterval);
+      }
+    })();
+    return () => { cancelled = true; window.clearInterval(stepInterval); };
   }, [stage, selectedPair, marketType, timer, mode, futureEntryTime, addSignal]);
 
   // Live active trade expiry countdown effect
@@ -223,6 +267,13 @@ export const DashboardView: React.FC = () => {
         return;
       }
     }
+    const overrideStreak = Number(localStorage.getItem('frk_risk_override_streak'));
+    const verdict = checkRisk(loadRiskSettings(), loadRiskDay(),
+      overrideStreak === consecutiveLosses ? 0 : consecutiveLosses, Date.now() < cooldownUntil);
+    if (!verdict.pass) {
+      setErrorMsg(`RISK BLOCK: ${verdict.reasons.join(' · ')}`);
+      return;
+    }
     setErrorMsg('');
     setIsCopied(false);
     setIsPriceCopied(false);
@@ -238,6 +289,10 @@ export const DashboardView: React.FC = () => {
     setRecordedSignalId(activeSignal.id);
     setRecordedOutcome(outcome);
 
+    const day = loadRiskDay();
+    if (outcome === 'win') day.winsToday += 1; else day.lossesToday += 1;
+    saveRiskDay(day);
+    notifyAlert('FR-KING result recorded', `${activeSignal.pair} ${outcome.toUpperCase()}`);
     if (outcome === 'win') {
       localStorage.removeItem(LOSS_STREAK_KEY);
       setConsecutiveLosses(0);
@@ -258,6 +313,9 @@ export const DashboardView: React.FC = () => {
   };
 
   const handleContinueAfterLossWarning = () => {
+    // User explicitly chose to continue: risk manager must not re-block
+    // this same streak. A further loss raises the streak and re-triggers.
+    localStorage.setItem('frk_risk_override_streak', String(consecutiveLosses));
     localStorage.removeItem(COOLDOWN_UNTIL_KEY);
     setCooldownUntil(0);
     setCooldownSecondsLeft(0);
@@ -276,8 +334,8 @@ export const DashboardView: React.FC = () => {
       `⏱ Duration: ${activeSignal.timer}`,
       `⏰ Entry: ${formatTime(activeSignal.entry)}`,
       `⌛ Expiry: ${formatTime(activeSignal.expiry)}`,
-      `🔥 Accuracy: ${activeSignal.accuracy || '98.6%'}`,
-      `💰 Est. Payout: ${activeSignal.payout || '92%'}`,
+      `🎯 Confidence (indicator agreement): ${activeSignal.accuracy || '—'}`,
+      `💰 Payout: ${activeSignal.payout || 'Check Quotex'}`,
       `🏛 Broker: Quotex`,
       `━━━━━━━━━━━━━━━━━━`,
       `⚡ FR JENU BOT AI BOT PRO`,
@@ -508,13 +566,13 @@ export const DashboardView: React.FC = () => {
             <div className="metrics">
               <div className="metric">
                 <Brain />
-                <small>AI ACCURACY</small>
-                <strong>98.6%</strong>
+                <small>CONFIDENCE</small>
+                <strong>50–78%</strong>
               </div>
               <div className="metric">
                 <TrendingUp />
-                <small>SIGNAL STR.</small>
-                <strong>98.7%</strong>
+                <small>BACKTEST</small>
+                <strong>Honest</strong>
               </div>
               <div className="metric">
                 <Clock />
@@ -524,7 +582,7 @@ export const DashboardView: React.FC = () => {
               <div className="metric">
                 <Activity />
                 <small>TODAY</small>
-                <strong>{Math.max(32, todayCount)}</strong>
+                <strong>{todayCount}</strong>
               </div>
 
             </div>
@@ -538,7 +596,7 @@ export const DashboardView: React.FC = () => {
               GENERATING <span>SIGNALS</span>
             </h2>
             <p className="terminal-subtitle">
-              Please wait while our AI analyzes the market and finds the best opportunity...
+              Fetching real closed candles, detecting setup, and backtesting similar setups...
             </p>
 
             {/* Authentic Radar Scanner SVG */}
@@ -1017,7 +1075,7 @@ export const DashboardView: React.FC = () => {
                           : 'bg-[var(--sell)]/20 text-[var(--sell)] border border-[var(--sell)]/40'
                       }`}
                     >
-                      {activeSignal.direction === 'BUY' ? '▲ CALL / HIGHER' : '▼ PUT / LOWER'}
+                      {activeSignal.direction === 'BUY' ? '▲ CALL / HIGHER' : activeSignal.direction === 'SELL' ? '▼ PUT / LOWER' : '⏸ NO TRADE — WAIT'}
                     </span>
                     <span className="text-[10px] text-[var(--text-muted)] font-mono">
                       {activeSignal.timer}
@@ -1039,7 +1097,7 @@ export const DashboardView: React.FC = () => {
                     <ArrowDown strokeWidth={3.5} size={32} className="animate-bounce" />
                   )}
                   <span className="font-['Oxanium'] font-black text-sm md:text-base leading-none">
-                    {activeSignal.direction === 'BUY' ? 'UP' : 'DOWN'}
+                    {activeSignal.direction === 'BUY' ? 'UP' : activeSignal.direction === 'SELL' ? 'DOWN' : 'WAIT'}
                   </span>
                   <span className="text-[8px] font-bold tracking-widest uppercase opacity-85 mt-0.5">
                     {activeSignal.direction}
@@ -1072,11 +1130,11 @@ export const DashboardView: React.FC = () => {
 
                 <div className="bg-black/40 border border-white/10 rounded-xl p-2.5 text-left">
                   <div className="text-[9px] font-mono text-[var(--text-muted)] uppercase tracking-wider">
-                    Quotex Est. Payout
+                    Payout
                   </div>
                   <div className="text-base font-black font-mono text-[var(--primary)] tracking-wide mt-0.5 flex items-center gap-1">
-                    <span>{activeSignal.payout || '92%'}</span>
-                    <span className="text-[10px] text-[var(--buy)] font-bold">(+1.92x)</span>
+                    <span>{activeSignal.payout || 'Check Quotex'}</span>
+                    
                   </div>
                 </div>
               </div>
@@ -1149,18 +1207,31 @@ export const DashboardView: React.FC = () => {
                 </strong>
               </div>
               <div className="p-1 border-l border-[var(--surface-2)]">
-                <span className="text-[8px] font-mono text-[var(--text-muted)] uppercase block">ACCURACY</span>
+                <span className="text-[8px] font-mono text-[var(--text-muted)] uppercase block">CONFIDENCE</span>
                 <strong className="text-xs font-mono font-bold text-[var(--buy)] block mt-0.5">
-                  {activeSignal.accuracy || '98.6%'}
+                  {activeSignal.accuracy || '—'}
                 </strong>
               </div>
               <div className="p-1 border-l border-[var(--surface-2)]">
-                <span className="text-[8px] font-mono text-[var(--text-muted)] uppercase block">STRENGTH</span>
+                <span className="text-[8px] font-mono text-[var(--text-muted)] uppercase block">SETUP</span>
                 <strong className="text-xs font-mono font-bold text-[var(--warning)] block mt-0.5">
-                  {activeSignal.strength || '98.8%'}
+                  {activeSignal.strength || '—'}
                 </strong>
               </div>
             </div>
+
+            {(activeSignal.backtest || activeSignal.reasons) && (
+              <div className="bg-[var(--bg)] border border-[var(--warning)]/30 rounded-2xl p-3 text-[11px] leading-relaxed">
+                <strong className="text-[var(--warning)] uppercase tracking-wide">Backtest — honest odds</strong>
+                <p className="text-white mt-1">{activeSignal.backtest}</p>
+                {activeSignal.reasons && (
+                  <ul className="text-[var(--text-muted)] mt-1 list-disc pl-4">
+                    {activeSignal.reasons.map((r) => <li key={r}>{r}</li>)}
+                  </ul>
+                )}
+                <p className="text-[var(--text-muted)] mt-1">Source: {activeSignal.source} · Entry on next candle boundary (closed-candle confirmation)</p>
+              </div>
+            )}
 
             {/* Technical Confluences & Confirmation Indicators Card */}
             <div className="bg-[var(--bg)] border border-[var(--primary)]/20 rounded-2xl p-3 shadow-inner">
@@ -1168,11 +1239,11 @@ export const DashboardView: React.FC = () => {
                 <div className="flex items-center gap-1.5">
                   <Brain size={14} className="text-[var(--primary)]" />
                   <span className="font-['Oxanium'] font-bold text-[11px] text-white tracking-wide uppercase">
-                    AI CONFLUENCE MATRIX
+                    SETUP + INDICATORS (REAL CANDLES)
                   </span>
                 </div>
                 <span className="inline-flex items-center gap-1 text-[9px] font-mono text-[var(--buy)] bg-[var(--buy)]/10 px-2 py-0.5 rounded-full border border-[var(--buy)]/30">
-                  <ShieldCheck size={10} /> 6/6 Confirmed
+                  <ShieldCheck size={10} /> {activeSignal.setup || '—'}
                 </span>
               </div>
 
@@ -1180,20 +1251,20 @@ export const DashboardView: React.FC = () => {
                 <div className="bg-[var(--surface-1)] border border-[var(--surface-2)] rounded-xl p-2">
                   <div className="flex items-center justify-between text-[var(--text-muted)] font-mono text-[9px]">
                     <span>RSI (14)</span>
-                    <span className="text-white font-bold">{activeSignal.direction === 'BUY' ? 'OVERSOLD' : 'OVERBOUGHT'}</span>
+                    <span className="text-white font-bold">RSI 14</span>
                   </div>
                   <div className="font-bold text-white text-[11px] mt-0.5">
-                    {activeSignal.rsi || '24.5 (Pivot Point)'}
+                    {activeSignal.rsi || '—'}
                   </div>
                 </div>
 
                 <div className="bg-[var(--surface-1)] border border-[var(--surface-2)] rounded-xl p-2">
                   <div className="flex items-center justify-between text-[var(--text-muted)] font-mono text-[9px]">
                     <span>MACD HISTOGRAM</span>
-                    <span className="text-[var(--buy)] font-bold">CROSSOVER</span>
+                    <span className="text-[var(--buy)] font-bold">HISTOGRAM</span>
                   </div>
                   <div className="font-bold text-white text-[11px] mt-0.5">
-                    {activeSignal.macd || '+0.00035 (Strong)'}
+                    {activeSignal.macd || '—'}
                   </div>
                 </div>
 
@@ -1203,17 +1274,17 @@ export const DashboardView: React.FC = () => {
                     <span className="text-[var(--primary)] font-bold">MOMENTUM</span>
                   </div>
                   <div className="font-bold text-white text-[11px] mt-0.5">
-                    {activeSignal.stoch || '%K 18.2 / %D 20.4'}
+                    {activeSignal.stoch || '—'}
                   </div>
                 </div>
 
                 <div className="bg-[var(--surface-1)] border border-[var(--surface-2)] rounded-xl p-2">
                   <div className="flex items-center justify-between text-[var(--text-muted)] font-mono text-[9px]">
                     <span>MA CONSENSUS</span>
-                    <span className="text-[var(--buy)] font-bold">ALIGNED</span>
+                    <span className="text-[var(--buy)] font-bold">VOTE</span>
                   </div>
                   <div className="font-bold text-white text-[11px] mt-0.5">
-                    {activeSignal.maVote || '10/10 Strong Signal'}
+                    {activeSignal.maVote || '—'}
                   </div>
                 </div>
               </div>
@@ -1264,15 +1335,15 @@ export const DashboardView: React.FC = () => {
               <div className="win-grid">
                 <div className="win-stat">
                   <small>TODAY</small>
-                  <strong>92%</strong>
+                  <strong>{loadRiskDay().winsToday}W/{loadRiskDay().lossesToday}L</strong>
                 </div>
                 <div className="win-stat">
-                  <small>WEEK</small>
-                  <strong>89%</strong>
+                  <small>STREAK</small>
+                  <strong>{consecutiveLosses}/{LOSS_STREAK_LIMIT}</strong>
                 </div>
                 <div className="win-stat">
-                  <small>MONTH</small>
-                  <strong>87%</strong>
+                  <small>WIN RATE</small>
+                  <strong>Tracked</strong>
                 </div>
               </div>
             </section>
@@ -1293,7 +1364,7 @@ export const DashboardView: React.FC = () => {
         )}
 
         <p className="signal-note">
-          Simulated signals · GPT Astra 2.9
+          Real-candle analysis · confidence is indicator agreement, not a win rate · OTC uses underlying pair unless exact feed is configured
         </p>
       </section>
       </section>
