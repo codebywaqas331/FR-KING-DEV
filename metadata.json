@@ -1,6 +1,0 @@
-{
-  "name": "Personal Assistant",
-  "description": "An interactive smart personal assistant driven by the Gemini API, equipped with chat, task planner, quick notes, and context-aware insights, backed by locally persisted Room database.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
