@@ -1,0 +1,36 @@
+{
+  "name": "FR Jenu Bot",
+  "short_name": "FR Jenu Bot",
+  "description": "FR Jenu Bot trading intelligence terminal.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#050505",
+  "theme_color": "#050505",
+  "categories": [
+    "finance",
+    "productivity"
+  ],
+  "icons": [
+    {
+      "src": "/favicon-32x32.png",
+      "sizes": "32x32",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/apple-touch-icon-180x180.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/fr-jenu-bot.webp",
+      "sizes": "768x768",
+      "type": "image/webp",
+      "purpose": "any"
+    }
+  ]
+}
