@@ -82,3 +82,36 @@ abhi underlying pair par hai, exact Quotex OTC nahi; card par source
 saaf likha ayega. Deploy tum khud Hostinger mein karna, env vars set
 karke, phir health check. Purani zip mein asal passwords thay —
 rotate kar lena.
+
+## 6-step signal generation flow (added 2026-12-31)
+Generate now analyses 6 points **in order**, each step doing its real
+computation and finishing before the next starts — the checklist is
+not a timer animation:
+1. **Scanning Market Data** — fetches real candles, validates count
+   (60+ closed), freshness (live market) and source.
+2. **Analyzing Price Action** — 20-candle range position, 5-candle
+   momentum, candle body/wick structure.
+3. **Checking Market Trends** — EMA20/EMA50 alignment + 10-MA vote.
+4. **Detecting Patterns** — scanner setup (breakout / oversold bounce
+   / overbought rejection / trend pullback) + RSI/MACD/Stochastic.
+5. **Backtesting Setups** — same rule replayed on recent candles,
+   honest wins/losses.
+6. **Finalizing Signal** — combines all steps into CALL / PUT /
+   NO TRADE with entry at the next minute boundary; risk-manager
+   PASS/BLOCK is checked here too.
+Each completed step shows its real result under the step name
+(e.g. "214 closed candles · Twelve Data", "13W/15L of 28 setups").
+If any step fails (no data, stale market, risk block), that step is
+marked with a red error, the flow stops, and **no signal is
+generated** — never a fake fallback. A 300ms minimum display per
+step keeps the checklist readable; total generation stays fast
+(about 2 seconds typical, no old 6-second fake delay).
+
+### Roman Urdu
+Signal generate karte waqt pehle 6 points ek ek karke analyse hote
+hain — market data scan, price action, trend, patterns, backtest —
+phir akhri step mein signal banta hai. Har step apna asal kaam
+karta hai, sirf animation nahi hai; step complete hone par us ka
+result bhi likha ata hai. Agar kisi step par data na mile ya risk
+limit block kare, to wahi step red error dikhata hai aur signal
+nahi banta — fake signal kabhi nahi ayega.

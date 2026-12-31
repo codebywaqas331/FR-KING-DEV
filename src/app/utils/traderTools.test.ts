@@ -76,3 +76,55 @@ describe('risk manager', () => {
     expect(v.reasons.length).toBeGreaterThanOrEqual(2);
   });
 });
+
+import { runSignalPipeline, SignalStepError, SIGNAL_STEPS } from './traderTools';
+
+describe('6-step signal pipeline', () => {
+  const nowMs = Date.UTC(2026, 0, 1) + 80 * 60000;
+  it('runs all 6 steps in order, each done before next active', async () => {
+    const events: string[] = [];
+    const result = await runSignalPipeline({
+      fetchCandles: async () => ({ candles: candles(uptrend), source: 'TestFeed' }),
+      expiryCandles: 1, minStepMs: 0, nowMs: () => nowMs,
+      onStep: (id, status) => events.push(`${id}:${status}`),
+    });
+    expect(events).toEqual(SIGNAL_STEPS.flatMap((s) => [`${s.id}:active`, `${s.id}:done`]));
+    expect(result.source).toBe('TestFeed');
+    expect(result.analysis.reasons.length).toBeGreaterThan(2);
+  });
+  it('failure at scanning stops flow, no later steps, no signal', async () => {
+    const events: string[] = [];
+    await expect(runSignalPipeline({
+      fetchCandles: async () => { throw new Error('Market data unavailable. No signal generated.'); },
+      expiryCandles: 1, minStepMs: 0, nowMs: () => nowMs,
+      onStep: (id, status) => events.push(`${id}:${status}`),
+    })).rejects.toBeInstanceOf(SignalStepError);
+    expect(events).toEqual(['scanning:active', 'scanning:error']);
+  });
+  it('insufficient candles fails at scanning step', async () => {
+    await expect(runSignalPipeline({
+      fetchCandles: async () => ({ candles: candles([1.1, 1.101]) }),
+      expiryCandles: 1, minStepMs: 0, nowMs: () => nowMs,
+    })).rejects.toMatchObject({ step: 'scanning' });
+  });
+  it('NO_TRADE path completes all 6 steps', async () => {
+    const done: string[] = [];
+    const result = await runSignalPipeline({
+      fetchCandles: async () => ({ candles: candles(flat) }),
+      expiryCandles: 1, minStepMs: 0, nowMs: () => nowMs,
+      onStep: (id, status) => { if (status === 'done') done.push(id); },
+    });
+    expect(done).toEqual(SIGNAL_STEPS.map((s) => s.id));
+    expect(result.analysis.direction).toBe('NO_TRADE');
+  });
+  it('risk BLOCK at finalize stops signal with blocked reason', async () => {
+    const events: string[] = [];
+    await expect(runSignalPipeline({
+      fetchCandles: async () => ({ candles: candles(uptrend) }),
+      expiryCandles: 1, minStepMs: 0, nowMs: () => nowMs,
+      riskCheck: () => ({ pass: false, reasons: ['Daily loss limit reached'] }),
+      onStep: (id, status) => events.push(`${id}:${status}`),
+    })).rejects.toMatchObject({ step: 'finalize' });
+    expect(events.at(-1)).toBe('finalize:error');
+  });
+});

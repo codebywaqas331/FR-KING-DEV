@@ -320,3 +320,247 @@ export function notifyAlert(title: string, body: string): void {
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate(120);
   } catch { /* ignore */ }
 }
+
+/* ------------- 6-step signal generation pipeline ------------- */
+/**
+ * Generation runs 6 real steps in order, each awaited before the
+ * next starts, so the checklist UI reflects actual work:
+ *  1 scanning   — fetch + validate real candles (count/freshness)
+ *  2 priceAction— range position, momentum, body/wick structure
+ *  3 trend      — EMA alignment, MA votes, trend strength
+ *  4 patterns   — scanner setup + RSI/MACD/Stochastic vote
+ *  5 backtest   — replay rule on recent candles, honest odds
+ *  6 finalize   — combine into CALL/PUT/NO_TRADE + risk PASS/BLOCK
+ * A short minimum display per step (default 300ms) is only for
+ * checklist readability, in addition to the real computation.
+ * Any step failure stops the flow: no signal, no fake fallback.
+ */
+
+export type SignalStepId =
+  | 'scanning' | 'priceAction' | 'trend' | 'patterns' | 'backtest' | 'finalize';
+
+export const SIGNAL_STEPS: { id: SignalStepId; title: string }[] = [
+  { id: 'scanning', title: 'Scanning Market Data' },
+  { id: 'priceAction', title: 'Analyzing Price Action' },
+  { id: 'trend', title: 'Checking Market Trends' },
+  { id: 'patterns', title: 'Detecting Patterns' },
+  { id: 'backtest', title: 'Backtesting Setups' },
+  { id: 'finalize', title: 'Finalizing Signal' },
+];
+
+export type SignalStepStatus = 'active' | 'done' | 'error';
+export type SignalStepCallback = (id: SignalStepId, status: SignalStepStatus, detail?: string) => void;
+
+export class SignalStepError extends Error {
+  step: SignalStepId;
+  constructor(step: SignalStepId, message: string) {
+    super(message);
+    this.step = step;
+  }
+}
+
+export interface PriceActionResult {
+  rangeHigh: number;
+  rangeLow: number;
+  /** 0 = at range low, 100 = at range high (last 20 closed candles). */
+  rangePositionPct: number;
+  /** % change over last 5 closed candles. */
+  momentumPct: number;
+  /** Average body size vs full range, last 10 candles (0-1). */
+  bodyRatio: number;
+  bias: 1 | -1 | 0;
+  reason: string;
+}
+
+export function analyzePriceAction(candles: Candle[]): PriceActionResult {
+  const last = candles[candles.length - 1]!;
+  const range = candles.slice(-20);
+  const rangeHigh = Math.max(...range.map((c) => c.high));
+  const rangeLow = Math.min(...range.map((c) => c.low));
+  const width = rangeHigh - rangeLow;
+  const rangePositionPct = width > 0 ? ((last.close - rangeLow) / width) * 100 : 50;
+  const fiveAgo = candles[candles.length - 6]?.close ?? last.close;
+  const momentumPct = fiveAgo !== 0 ? ((last.close - fiveAgo) / fiveAgo) * 100 : 0;
+  const recent = candles.slice(-10);
+  const bodyRatio = recent.reduce((sum, c) => {
+    const full = c.high - c.low;
+    return sum + (full > 0 ? Math.abs(c.close - c.open) / full : 0);
+  }, 0) / Math.max(1, recent.length);
+  const bias: 1 | -1 | 0 = momentumPct > 0.01 ? 1 : momentumPct < -0.01 ? -1 : 0;
+  const reason =
+    `Price at ${rangePositionPct.toFixed(0)}% of 20-candle range, ` +
+    `5-candle momentum ${momentumPct >= 0 ? '+' : ''}${momentumPct.toFixed(3)}%, ` +
+    `candle bodies ${(bodyRatio * 100).toFixed(0)}% of range`;
+  return { rangeHigh, rangeLow, rangePositionPct, momentumPct, bodyRatio, bias, reason };
+}
+
+export interface TrendResult {
+  direction: 'UP' | 'DOWN' | 'FLAT';
+  ema20: number;
+  ema50: number;
+  buyVotes: number;
+  maVote: string;
+  score: number;
+  reason: string;
+}
+
+export function analyzeTrend(candles: Candle[]): TrendResult {
+  const closes = candles.map((c) => c.close);
+  const last = candles[candles.length - 1]!;
+  const ema20 = emaSeries(closes, 20).at(-1) ?? last.close;
+  const ema50 = emaSeries(closes, 50).at(-1) ?? last.close;
+  const maPeriods = [5, 8, 10, 12, 15, 20, 26, 30, 40, 50];
+  let buyVotes = 0;
+  for (const p of maPeriods) {
+    const m = sma(closes, p);
+    if (m !== null && last.close > m) buyVotes++;
+  }
+  const score = ema20 > ema50 ? 1 : ema20 < ema50 ? -1 : 0;
+  const direction = score > 0 ? 'UP' : score < 0 ? 'DOWN' : 'FLAT';
+  return {
+    direction, ema20, ema50, buyVotes,
+    maVote: score >= 0 ? `${buyVotes}/10` : `${10 - buyVotes}/10`,
+    score,
+    reason: score > 0
+      ? `EMA20 above EMA50 (uptrend), ${buyVotes}/10 MAs below price`
+      : score < 0
+        ? `EMA20 below EMA50 (downtrend), ${10 - buyVotes}/10 MAs above price`
+        : 'EMA20 equals EMA50 (flat trend)',
+  };
+}
+
+export interface PatternResult {
+  setup: SetupKind;
+  bias: 1 | -1 | 0;
+  rsi: number;
+  macd: number;
+  stochK: number;
+  score: number;
+  reasons: string[];
+}
+
+export function detectPatterns(candles: Candle[]): PatternResult {
+  const closes = candles.map((c) => c.close);
+  const r = rsi(closes);
+  const hist = macdHistogram(closes);
+  const k = stochasticK(candles);
+  const { setup, bias, reason } = detectSetup(candles);
+  let score = bias * 2;
+  const reasons = [reason];
+  if (hist > 0) { score += 1; reasons.push('MACD histogram positive'); }
+  else if (hist < 0) { score -= 1; reasons.push('MACD histogram negative'); }
+  if (r > 55 && r < 72) { score += 0.5; reasons.push(`RSI ${r.toFixed(0)} bullish zone`); }
+  else if (r < 45 && r > 28) { score -= 0.5; reasons.push(`RSI ${r.toFixed(0)} bearish zone`); }
+  reasons.push(`Stochastic %K ${k.toFixed(0)}`);
+  return { setup, bias, rsi: r, macd: hist, stochK: k, score, reasons };
+}
+
+/** Step 6: combine step outputs into the final honest signal. */
+export function finalizeSignal(
+  candles: Candle[],
+  priceAction: PriceActionResult,
+  trend: TrendResult,
+  patterns: PatternResult,
+): SignalAnalysis {
+  const last = candles[candles.length - 1]!;
+  const score = patterns.score + trend.score;
+  const direction: SignalAnalysis['direction'] =
+    patterns.setup === 'NONE' || Math.abs(score) < 2 ? 'NO_TRADE' : score > 0 ? 'BUY' : 'SELL';
+  const confidence = Math.min(78, Math.max(50, Math.round(50 + Math.abs(score) * 6)));
+  const reasons = [priceAction.reason, trend.reason, ...patterns.reasons];
+  if (direction === 'NO_TRADE') reasons.push('Weak/conflicting indicators — NO TRADE, wait for a setup');
+  return {
+    direction, setup: patterns.setup, confidence,
+    rsi: patterns.rsi, macd: patterns.macd, stochK: patterns.stochK,
+    maVote: trend.maVote, reasons, lastClose: last.close, candleTime: last.datetime,
+  };
+}
+
+export interface PipelineInput {
+  /** Step 1 fetch: returns raw candles + source label from the API. */
+  fetchCandles: () => Promise<{ candles: Candle[]; source?: string }>;
+  expiryCandles: number;
+  /** Live market requires fresh data; OTC underlying may be older. */
+  requireFresh?: boolean;
+  /** Risk-manager check run at finalize; BLOCK stops the signal. */
+  riskCheck?: () => RiskVerdict;
+  onStep?: SignalStepCallback;
+  /** Minimum checklist display per step, ms (readability only). */
+  minStepMs?: number;
+  nowMs?: () => number;
+}
+
+export interface PipelineResult {
+  analysis: SignalAnalysis;
+  backtest: BacktestResult;
+  priceAction: PriceActionResult;
+  trend: TrendResult;
+  patterns: PatternResult;
+  candles: Candle[];
+  source?: string | undefined;
+}
+
+const yieldToUi = () => new Promise<void>((resolve) => {
+  // Race rAF with a timeout: some environments (jsdom, hidden tabs)
+  // never fire animation frames, and the pipeline must not hang.
+  let settled = false;
+  const done = () => { if (!settled) { settled = true; resolve(); } };
+  if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(done);
+  setTimeout(done, 50);
+});
+
+export async function runSignalPipeline(input: PipelineInput): Promise<PipelineResult> {
+  const minStepMs = input.minStepMs ?? 300;
+  const now = input.nowMs ?? Date.now;
+  const runStep = async <T>(id: SignalStepId, work: () => Promise<T> | T, detail: (r: T) => string): Promise<T> => {
+    input.onStep?.(id, 'active');
+    await yieldToUi();
+    const started = Date.now();
+    try {
+      const result = await work();
+      const elapsed = Date.now() - started;
+      if (elapsed < minStepMs) await new Promise((r) => setTimeout(r, minStepMs - elapsed));
+      input.onStep?.(id, 'done', detail(result));
+      await yieldToUi();
+      return result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Step failed. No signal generated.';
+      input.onStep?.(id, 'error', message);
+      throw err instanceof SignalStepError ? err : new SignalStepError(id, message);
+    }
+  };
+
+  // 1. Scanning Market Data — fetch + validate real candles.
+  const scanned = await runStep('scanning', async () => {
+    const { candles: raw, source } = await input.fetchCandles();
+    const closed = closedCandlesOnly(raw, now());
+    if (closed.length < 60)
+      throw new Error('Not enough closed candles (market may be closed). No signal generated.');
+    const lastTime = new Date(`${closed[closed.length - 1]!.datetime.replace(' ', 'T')}Z`).getTime();
+    if (input.requireFresh && now() - lastTime > 5 * 60000)
+      throw new Error('Market data is stale (market closed?). No signal generated.');
+    return { candles: closed, source };
+  }, (r) => `${r.candles.length} closed candles${r.source ? ` · ${r.source}` : ''}`);
+
+  const candles = scanned.candles;
+  // 2. Analyzing Price Action
+  const priceAction = await runStep('priceAction', () => analyzePriceAction(candles), (r) => r.reason);
+  // 3. Checking Market Trends
+  const trend = await runStep('trend', () => analyzeTrend(candles), (r) => r.reason);
+  // 4. Detecting Patterns
+  const patterns = await runStep('patterns', () => detectPatterns(candles),
+    (r) => `${r.setup.replace(/_/g, ' ')} · RSI ${r.rsi.toFixed(0)} · Stoch %K ${r.stochK.toFixed(0)}`);
+  // 5. Backtesting Setups
+  const backtest = await runStep('backtest', () => backtestRule(candles, input.expiryCandles),
+    (r) => r.occurrences > 0 ? `${r.wins}W/${r.losses}L of ${r.occurrences} similar setups` : r.verdict);
+  // 6. Finalizing Signal (+ risk PASS/BLOCK)
+  const analysis = await runStep('finalize', () => {
+    if (input.riskCheck) {
+      const verdict = input.riskCheck();
+      if (!verdict.pass) throw new Error(`RISK BLOCK: ${verdict.reasons.join(' · ')}`);
+    }
+    return finalizeSignal(candles, priceAction, trend, patterns);
+  }, (r) => `${r.direction === 'BUY' ? 'CALL' : r.direction === 'SELL' ? 'PUT' : 'NO TRADE'} · ${r.confidence}% indicator agreement`);
+
+  return { analysis, backtest, priceAction, trend, patterns, candles, source: scanned.source };
+}

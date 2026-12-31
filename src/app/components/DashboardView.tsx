@@ -12,8 +12,8 @@ import {
 import { SignalItem } from '../types.ts';
 import { parseTimerDurationMs, playSignalCatchNotification } from '../utils/marketSimulator.ts';
 import {
-  analyzeCandles, backtestRule, checkRisk, closedCandlesOnly, loadRiskDay,
-  loadRiskSettings, nextEntryTime, notifyAlert, saveRiskDay,
+  checkRisk, loadRiskDay, loadRiskSettings, nextEntryTime, notifyAlert,
+  runSignalPipeline, saveRiskDay, SIGNAL_STEPS,
 } from '../utils/traderTools.ts';
 import {
   Zap,
@@ -86,7 +86,8 @@ export const DashboardView: React.FC = () => {
   const [activeSignal, setActiveSignal] = useState<SignalItem | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [scanStepIndex, setScanStepIndex] = useState<number>(0);
-  const [countdown, setCountdown] = useState<number>(6);
+  const [stepStates, setStepStates] = useState<Record<string, 'pending' | 'active' | 'done' | 'error'>>({});
+  const [stepDetails, setStepDetails] = useState<Record<string, string>>({});
   const [isCopied, setIsCopied] = useState<boolean>(false);
   const [isPriceCopied, setIsPriceCopied] = useState<boolean>(false);
 
@@ -150,37 +151,51 @@ export const DashboardView: React.FC = () => {
     }
   };
 
-  // Signal generation: real closed candles -> setup + indicators + backtest.
-  // No fabricated signal: if market data is unavailable, show an error.
+  // Signal generation: 6 real steps in order (scan -> price action ->
+  // trend -> patterns -> backtest -> finalize). Each step does its own
+  // computation and is awaited before the next; the checklist reflects
+  // actual progress, not a timer. Any step failure = error, no signal.
   useEffect(() => {
     if (stage !== 'loading') return;
     let cancelled = false;
     setScanStepIndex(0);
-    const stepInterval = window.setInterval(() => {
-      setScanStepIndex((prev) => (prev < SCAN_STEPS.length - 1 ? prev + 1 : prev));
-    }, 450);
+    setStepStates({});
+    setStepDetails({});
 
     (async () => {
       try {
         const cleanPair = selectedPair.replace(/\s*\(OTC\)/i, '').trim();
-        const res = await fetch(
-          `/api/public/market/candles?symbol=${encodeURIComponent(cleanPair)}&interval=1m&limit=300`,
-        );
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok || !Array.isArray(data.candles)) {
-          throw new Error(data.error || 'Market data unavailable. No signal generated.');
-        }
-        const closed = closedCandlesOnly(data.candles, Date.now());
-        if (closed.length < 60) {
-          throw new Error('Not enough closed candles (market may be closed). No signal generated.');
-        }
-        const lastTime = new Date(`${closed[closed.length - 1].datetime.replace(' ', 'T')}Z`).getTime();
-        if (Date.now() - lastTime > 5 * 60000 && marketType === 'Live Markets') {
-          throw new Error('Market data is stale (market closed?). No signal generated.');
-        }
-        const analysis = analyzeCandles(closed);
         const durationMs = parseTimerDurationMs(timer);
-        const bt = backtestRule(closed, Math.max(1, Math.ceil(durationMs / 60000)));
+        const result = await runSignalPipeline({
+          expiryCandles: Math.max(1, Math.ceil(durationMs / 60000)),
+          requireFresh: marketType === 'Live Markets',
+          minStepMs: 300,
+          fetchCandles: async () => {
+            const res = await fetch(
+              `/api/public/market/candles?symbol=${encodeURIComponent(cleanPair)}&interval=1m&limit=300`,
+            );
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.ok || !Array.isArray(data.candles)) {
+              throw new Error(data.error || 'Market data unavailable. No signal generated.');
+            }
+            return { candles: data.candles, source: data.source };
+          },
+          riskCheck: () => {
+            const overrideStreak = Number(localStorage.getItem('frk_risk_override_streak'));
+            return checkRisk(loadRiskSettings(), loadRiskDay(),
+              overrideStreak === consecutiveLosses ? 0 : consecutiveLosses,
+              Date.now() < cooldownUntil);
+          },
+          onStep: (id, status, detail) => {
+            if (cancelled) return;
+            const idx = SIGNAL_STEPS.findIndex((step) => step.id === id);
+            if (idx >= 0) setScanStepIndex(status === 'done' ? Math.min(idx + 1, SIGNAL_STEPS.length) : idx);
+            setStepStates((prev) => ({ ...prev, [id]: status }));
+            if (detail) setStepDetails((prev) => ({ ...prev, [id]: detail }));
+          },
+        });
+        if (cancelled) return;
+        const { analysis, backtest: bt } = result;
         const entryMs = mode === 'future' && futureEntryTime
           ? new Date(futureEntryTime).getTime()
           : nextEntryTime(Date.now()).entryMs;
@@ -206,10 +221,9 @@ export const DashboardView: React.FC = () => {
             : bt.verdict,
           reasons: analysis.reasons,
           source: marketType === 'OTC Markets'
-            ? `${data.source || 'Market data'} underlying pair (not exact Quotex OTC price)`
-            : `${data.source || 'Market data'} live market`,
+            ? `${result.source || 'Market data'} underlying pair (not exact Quotex OTC price)`
+            : `${result.source || 'Market data'} live market`,
         };
-        if (cancelled) return;
         const day = loadRiskDay();
         day.signalsToday += 1;
         saveRiskDay(day);
@@ -218,17 +232,23 @@ export const DashboardView: React.FC = () => {
         if (newSig.direction !== 'NO_TRADE') addSignal(newSig);
         playSignalCatchNotification();
         notifyAlert('FR-KING signal ready', `${newSig.pair} ${newSig.direction} — entry ${formatTime(newSig.entry)}`);
-        setStage('result');
+        // Brief all-checks state so the completed 6 steps are visible.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (!cancelled) setStage('result');
       } catch (err) {
         if (cancelled) return;
+        // Failed step stays marked error on the checklist briefly,
+        // then back to idle with the honest error. No fake signal.
         setErrorMsg(err instanceof Error ? err.message : 'Market data unavailable. No signal generated.');
-        setStage('idle');
-      } finally {
-        window.clearInterval(stepInterval);
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        if (!cancelled) setStage('idle');
       }
     })();
-    return () => { cancelled = true; window.clearInterval(stepInterval); };
-  }, [stage, selectedPair, marketType, timer, mode, futureEntryTime, addSignal]);
+    return () => { cancelled = true; };
+    // addSignal intentionally not a dependency: its identity can change
+    // per render, which would restart the pipeline in a loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, selectedPair, marketType, timer, mode, futureEntryTime]);
 
   // Live active trade expiry countdown effect
   useEffect(() => {
@@ -278,7 +298,8 @@ export const DashboardView: React.FC = () => {
     setIsCopied(false);
     setIsPriceCopied(false);
     setScanStepIndex(0);
-    setCountdown(6);
+    setStepStates({});
+    setStepDetails({});
     setStage('loading');
   };
 
@@ -596,7 +617,7 @@ export const DashboardView: React.FC = () => {
               GENERATING <span>SIGNALS</span>
             </h2>
             <p className="terminal-subtitle">
-              Fetching real closed candles, detecting setup, and backtesting similar setups...
+              Analyzing all 6 points first — market data, price action, trend, patterns, backtest — then the signal is generated.
             </p>
 
             {/* Authentic Radar Scanner SVG */}
@@ -952,7 +973,7 @@ export const DashboardView: React.FC = () => {
                 Please wait...
               </p>
               <div className="text-4xl md:text-5xl font-black font-['Oxanium'] tracking-wider text-white drop-shadow-[0_0_20px_rgba(45,212,191,0.45)] my-2 font-mono select-none">
-                00:{String(countdown).padStart(2, '0')}
+                {Math.min(scanStepIndex + 1, SCAN_STEPS.length)}/{SCAN_STEPS.length}
               </div>
             </div>
 
@@ -960,16 +981,22 @@ export const DashboardView: React.FC = () => {
             <div className="w-full bg-[var(--bg)]/90 border border-[var(--primary)]/25 rounded-2xl p-3.5 shadow-[0_0_25px_rgba(0,0,0,0.8),inset_0_0_15px_rgba(45,212,191,0.04)] mt-1 mb-2">
               <div className="flex flex-col gap-2">
                 {SCAN_STEPS.map((step, idx) => {
-                  const isCompleted = idx < scanStepIndex;
-                  const isCurrent = idx === scanStepIndex;
-                  const isPending = idx > scanStepIndex;
+                  const stepId = SIGNAL_STEPS[idx]?.id;
+                  const state = stepId ? stepStates[stepId] : undefined;
+                  const isCompleted = state === 'done';
+                  const isCurrent = state === 'active';
+                  const isError = state === 'error';
+                  const isPending = !state;
+                  const detail = stepId ? stepDetails[stepId] : undefined;
                   const StepIcon = step.icon;
 
                   return (
                     <div
                       key={step.title}
-                      className={`flex items-center justify-between py-2 px-3 rounded-xl transition-all duration-300 ${
-                        isCurrent
+                      className={`scan-step flex items-center justify-between py-2 px-3 rounded-xl transition-all duration-300 ${
+                        isError
+                          ? 'bg-[var(--sell)]/10 border border-[var(--sell)]/40'
+                          : isCurrent
                           ? 'bg-[var(--primary)]/10 border border-[var(--primary)]/30 shadow-[0_0_15px_rgba(45,212,191,0.15)]'
                           : isCompleted
                           ? 'bg-transparent text-white'
@@ -988,24 +1015,38 @@ export const DashboardView: React.FC = () => {
                               : 'text-[var(--text-faint)]'
                           }`}
                         />
-                        <span
-                          className={`text-xs md:text-sm tracking-wide truncate ${
-                            isCompleted
-                              ? 'font-medium text-white'
-                              : isCurrent
-                              ? 'font-bold text-[var(--primary)]'
-                              : 'font-normal text-[var(--text-faint)]'
-                          }`}
-                        >
-                          {step.title}
+                        <span className="min-w-0">
+                          <span
+                            className={`block text-xs md:text-sm tracking-wide truncate ${
+                              isCompleted
+                                ? 'font-medium text-white'
+                                : isCurrent
+                                ? 'font-bold text-[var(--primary)]'
+                                : isError
+                                ? 'font-bold text-[var(--sell)]'
+                                : 'font-normal text-[var(--text-faint)]'
+                            }`}
+                          >
+                            {step.title}
+                          </span>
+                          {(isCompleted || isError) && detail && (
+                            <span className={`block text-[10px] leading-tight truncate ${isError ? 'text-[var(--sell)]' : 'text-[var(--text-muted)]'}`}>
+                              {detail}
+                            </span>
+                          )}
                         </span>
                       </div>
 
                       {/* Right status icon */}
                       <div className="shrink-0 ml-3">
                         {isCompleted && (
-                          <div className="w-5 h-5 rounded-full bg-[var(--primary)] text-black flex items-center justify-center shadow-[0_0_10px_rgba(45,212,191,0.6)]">
+                          <div className="scan-check w-5 h-5 rounded-full bg-[var(--primary)] text-black flex items-center justify-center shadow-[0_0_10px_rgba(45,212,191,0.6)]">
                             <Check size={12} strokeWidth={3.5} />
+                          </div>
+                        )}
+                        {isError && (
+                          <div className="w-5 h-5 rounded-full bg-[var(--sell)] text-white flex items-center justify-center text-[11px] font-black">
+                            !
                           </div>
                         )}
                         {isCurrent && (
