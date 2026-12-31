@@ -281,7 +281,9 @@ export function settleOutcome(
 
 export interface RiskSettings {
   enabled: boolean;
+  /** 0 = unlimited (default). A positive number caps signals per day. */
   maxSignalsPerDay: number;
+  settingsVersion?: number;
   maxLossesPerDay: number;
   maxConsecutiveLosses: number;
 }
@@ -293,9 +295,12 @@ export interface RiskDayState {
   winsToday: number;
 }
 
+export const RISK_SETTINGS_VERSION = 2;
+
 export const DEFAULT_RISK_SETTINGS: RiskSettings = {
   enabled: true,
-  maxSignalsPerDay: 20,
+  maxSignalsPerDay: 0, // unlimited by default
+  settingsVersion: RISK_SETTINGS_VERSION,
   maxLossesPerDay: 5,
   maxConsecutiveLosses: 3,
 };
@@ -319,24 +324,40 @@ export function checkRisk(
   const reasons: string[] = [];
   if (!settings.enabled) return { pass: true, reasons: ['Risk manager disabled in settings'] };
   if (cooldownActive) reasons.push('Loss-streak cooldown is active — pause or explicitly continue');
-  if (day.signalsToday >= settings.maxSignalsPerDay)
+  if (settings.maxSignalsPerDay > 0 && day.signalsToday >= settings.maxSignalsPerDay)
     reasons.push(`Daily signal limit reached (${day.signalsToday}/${settings.maxSignalsPerDay})`);
   if (day.lossesToday >= settings.maxLossesPerDay)
     reasons.push(`Daily loss limit reached (${day.lossesToday}/${settings.maxLossesPerDay}) — stop for today`);
   if (consecutiveLosses >= settings.maxConsecutiveLosses)
     reasons.push(`${consecutiveLosses} losses in a row (limit ${settings.maxConsecutiveLosses})`);
   return reasons.length === 0
-    ? { pass: true, reasons: [`PASS — ${day.signalsToday}/${settings.maxSignalsPerDay} signals, ${day.lossesToday}/${settings.maxLossesPerDay} losses today`] }
+    ? { pass: true, reasons: [`PASS — ${day.signalsToday}/${settings.maxSignalsPerDay > 0 ? settings.maxSignalsPerDay : '∞'} signals, ${day.lossesToday}/${settings.maxLossesPerDay} losses today`] }
     : { pass: false, reasons };
 }
 
 const RISK_SETTINGS_KEY = 'frk_risk_settings';
 const RISK_DAY_KEY = 'frk_risk_day';
 
+export function migrateRiskSettings(parsed: Partial<RiskSettings>): RiskSettings {
+  const merged: RiskSettings = { ...DEFAULT_RISK_SETTINGS, ...parsed };
+  // v1 default was 20 signals/day and blocked users at 20/20. Anyone still
+  // on the old default (no version marker) moves to unlimited. A limit the
+  // user picks after this update is stored with the new version and kept.
+  if ((parsed.settingsVersion ?? 1) < RISK_SETTINGS_VERSION && parsed.maxSignalsPerDay === 20) {
+    merged.maxSignalsPerDay = 0;
+  }
+  merged.settingsVersion = RISK_SETTINGS_VERSION;
+  return merged;
+}
+
 export function loadRiskSettings(): RiskSettings {
   try {
     const raw = localStorage.getItem(RISK_SETTINGS_KEY);
-    if (raw) return { ...DEFAULT_RISK_SETTINGS, ...JSON.parse(raw) };
+    if (raw) {
+      const migrated = migrateRiskSettings(JSON.parse(raw) as Partial<RiskSettings>);
+      saveRiskSettings(migrated); // persist migration so 20/20 block is gone for good
+      return migrated;
+    }
   } catch { /* ignore */ }
   return { ...DEFAULT_RISK_SETTINGS };
 }

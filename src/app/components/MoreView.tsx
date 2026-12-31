@@ -134,9 +134,17 @@ export const MoreView: React.FC = () => {
               onChange={(e) => updateRisk({ enabled: e.target.checked })} />
           </label>
           <label className="link-row">
-            <div><strong>Max signals / day</strong><small>Default 20</small></div>
-            <input type="number" min="1" max="200" value={risk.maxSignalsPerDay} style={{ width: 72 }}
-              onChange={(e) => updateRisk({ maxSignalsPerDay: Math.max(1, Number(e.target.value) || 1) })} />
+            <div><strong>Max signals / day</strong><small>Default Unlimited — signal count never blocks</small></div>
+            <select value={risk.maxSignalsPerDay} style={{ width: 110 }}
+              onChange={(e) => updateRisk({ maxSignalsPerDay: Number(e.target.value) })}>
+              <option value={0}>Unlimited</option>
+              <option value={20}>20 / day</option>
+              <option value={50}>50 / day</option>
+              <option value={100}>100 / day</option>
+              {![0, 20, 50, 100].includes(risk.maxSignalsPerDay) && (
+                <option value={risk.maxSignalsPerDay}>{risk.maxSignalsPerDay} / day</option>
+              )}
+            </select>
           </label>
           <label className="link-row">
             <div><strong>Max losses / day</strong><small>Default 5 — then stop for today</small></div>

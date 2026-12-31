@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeCandles, backtestRule, checkRisk, closedCandlesOnly, detectSetup,
-  nextEntryTime, DEFAULT_RISK_SETTINGS, freshRiskDay, type Candle,
+  nextEntryTime, DEFAULT_RISK_SETTINGS, freshRiskDay, migrateRiskSettings, type Candle,
 } from './traderTools';
 
 function candles(closes: number[], startMs = Date.UTC(2026, 0, 1)): Candle[] {
@@ -69,6 +69,26 @@ describe('risk manager', () => {
     const v = checkRisk(DEFAULT_RISK_SETTINGS, bad, 0, false);
     expect(v.pass).toBe(false);
     expect(v.reasons.join(' ')).toMatch(/Daily loss limit/);
+  });
+  it('unlimited signals by default — never blocks at 20 or 100', () => {
+    expect(DEFAULT_RISK_SETTINGS.maxSignalsPerDay).toBe(0);
+    for (const n of [20, 100, 1000]) {
+      const day = { ...freshRiskDay(), signalsToday: n };
+      expect(checkRisk(DEFAULT_RISK_SETTINGS, day, 0, false).pass).toBe(true);
+    }
+  });
+  it('a chosen daily limit still blocks', () => {
+    const settings = { ...DEFAULT_RISK_SETTINGS, maxSignalsPerDay: 50 };
+    const day = { ...freshRiskDay(), signalsToday: 50 };
+    const v = checkRisk(settings, day, 0, false);
+    expect(v.pass).toBe(false);
+    expect(v.reasons.join(' ')).toMatch(/Daily signal limit reached \(50\/50\)/);
+  });
+  it('migrates old stored default 20 to unlimited, keeps a newly chosen 20', () => {
+    const old = migrateRiskSettings({ enabled: true, maxSignalsPerDay: 20, maxLossesPerDay: 5, maxConsecutiveLosses: 3 });
+    expect(old.maxSignalsPerDay).toBe(0);
+    const chosen = migrateRiskSettings({ ...old, maxSignalsPerDay: 20 });
+    expect(chosen.maxSignalsPerDay).toBe(20);
   });
   it('BLOCK on consecutive losses and cooldown', () => {
     const v = checkRisk(DEFAULT_RISK_SETTINGS, freshRiskDay(), 3, true);

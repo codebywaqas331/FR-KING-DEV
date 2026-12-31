@@ -228,3 +228,13 @@ flow — never share password/token in chat.
   mobile par blur/extra animation band karke app halki kar di hai
   taake hang kam ho. Purani fazool CSS (~530 lines) hata di hai.
   Theme (teal/aqua/gold) aur saara function waisa hi hai.
+
+## Unlimited signals (daily limit fix)
+
+- "RISK BLOCK: Daily signal limit reached (20/20)" is gone. Max signals/day now defaults to **Unlimited** — signal count never blocks generation. Today's count is still shown in More → Risk Manager for stats.
+- Existing users: settings saved with the old default (20) are migrated to Unlimited automatically on first load after deploy — a user stuck at 20/20 can generate again immediately, no settings change or cache clear needed.
+- A limit can still be chosen in More → Risk Manager (20 / 50 / 100 per day); a chosen limit is kept and still blocks when reached.
+- Other protections unchanged: daily loss limit, 3-losses-in-a-row popup/cooldown, high-impact news NO TRADE popup.
+- Note: unlimited signals still use market-data API quota (Twelve Data free: 800 calls/day, cached/shared) — see setup guide.
+
+Roman Urdu: Ab rozana signal ki koi limit nahi — 20/20 par block nahi hoga. Purane users ki setting khud Unlimited ho jayegi, kuch karne ki zaroorat nahi. Agar limit chahiye to More → Risk Manager mein 20/50/100 chun sakte ho. Loss wali protection (daily loss, 3 loss popup, news popup) waisi hi hai.
