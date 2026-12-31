@@ -158,3 +158,73 @@ publicly accessible from here (clone asked for credentials), so
 nothing was pushed. To update the repo: upload this zip's contents
 to the repo yourself, or add a collaborator / use a secure token
 flow — never share password/token in chat.
+
+## NO TRADE popup (2026-12-31)
+- English: NO TRADE no longer shows the big result card. After the 6 steps, a small popup shows only "⏸ WAIT — NO TRADE", one short line (e.g. "No clear setup. Trade after 15 minutes."), and an OK button. The 15 minutes is guidance text only — no lock/cooldown; closing it (OK, backdrop tap, or Escape) returns to the generate screen and the user can generate again. CALL/PUT cards are unchanged.
+- Roman Urdu: NO TRADE par ab bara result card nahi ayega. 6 steps ke baad sirf chota popup ayega: "⏸ WAIT — NO TRADE", ek short line "Trade after 15 minutes.", aur OK button. Ye sirf text guidance hai, koi lock nahi — OK dabane par wapas generate screen aa jayegi.
+
+## AI Market + News Analysis (2026-12-31)
+- English: Before a signal is finalized, the backend now analyses the
+  whole market and checks economic news. Endpoint:
+  GET /api/public/market-context?pair=EUR/USD&market=live — it reads a
+  7-pair major basket (EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD,
+  USD/CHF, NZD/USD) from Twelve Data 5-minute candles (cached 120s,
+  shared across users, to protect the free quota) and computes USD
+  strength, risk mood, volatility level and trading session. News comes
+  from the free ForexFactory weekly calendar (no key, cached 30 min);
+  if it cannot be fetched, the result honestly says "news check
+  unavailable" — events are never invented. Rules: high-impact news
+  for the pair's currencies within 15 minutes before/after → NO TRADE
+  popup "High-impact news soon. Trade after 15 minutes."; extreme
+  volatility with a weak setup → NO TRADE; whole-market bias strongly
+  against the direction → NO TRADE (weak confidence) or confidence
+  reduced by 5. The check runs inside step 3 (Checking Market Trends)
+  of the 6 steps, its result shows in the step detail and as a
+  "Market: ..." line on the result card. Toggle: More → "AI Market +
+  News Analysis" (ON by default). No new API key/env var needed.
+  Limits: free calendar is a weekly file (times can shift), basket
+  refresh costs up to 7 Twelve Data calls per 2 minutes when uncached,
+  and context is a risk filter, not a guarantee.
+- Roman Urdu: Signal finalize hone se pehle backend ab puri market
+  analyse karta hai aur economic news check karta hai. 7 major pairs
+  se USD strength, volatility aur session nikalta hai, aur
+  ForexFactory calendar se high-impact news dekhta hai. Agar pair ki
+  currency ki high-impact news 15 minute ke andar hai to NO TRADE
+  popup ayega: "High-impact news soon. Trade after 15 minutes."
+  News na mile to saaf likha ayega "news check unavailable", jhooti
+  news kabhi nahi banegi. Ye option More screen mein "AI Market +
+  News Analysis" toggle se band bhi ho sakta hai. Koi nayi API key
+  nahi chahiye.
+
+## CSS FIX PASS (2026-12-31)
+
+- English: Full CSS audit + fix. Biggest find: `src/animations.css`
+  was never imported in the Next.js layout, so no animations were
+  loading at all — now imported after `styles.css` in
+  `src/app/layout.tsx` (still a separate file; remove that one import
+  to disable). Added proper viewport (`device-width`,
+  `viewport-fit=cover`) so safe-area insets work. All `100vh` →
+  `100dvh` (mobile browser chrome no longer cuts content). Bottom
+  nav and page padding respect the iPhone home-indicator safe area.
+  Tap targets raised to 40px+ (admin filters, close/eye buttons,
+  tabs, FAQ, bottom nav, generate 48px). Inputs are 16px on mobile
+  (no iOS auto-zoom). Smallest 7-8px labels bumped to 9px. Loss
+  popup is now a mobile bottom sheet like the NO TRADE popup.
+  Activation features go 4→2→1 columns on small phones. 360px
+  layout tightened (status icons hide, padding shrinks). Mobile
+  perf: no backdrop-blur anywhere on mobile, aurora background is
+  one static layer on mobile, starfield drop-shadow filters removed,
+  `background-attachment: fixed` removed. Global reduced-motion
+  coverage added. Focus-visible outlines everywhere. ~530 lines of
+  dead CSS removed (old chart toolbar/OHLC/canvas, old result ring,
+  unused signal-hero/confidence hooks). Z-index scale defined
+  (sidebar 20, bottom nav 30, modal 100, popups 120).
+- Roman Urdu: Puri app ki CSS check karke fix kar di hai. Sab se
+  bara masla ye tha ke animations.css app mein load hi nahi ho rahi
+  thi — ab layout mein import kar di hai, file alag hi rakhi hai.
+  Mobile par bottom nav ab home-indicator se takrayegi nahi, buttons
+  ungli se asani se dabenge (40px+), input par tap karne se iPhone
+  zoom nahi karega, choti 7-8px wali writing bari kar di hai, aur
+  mobile par blur/extra animation band karke app halki kar di hai
+  taake hang kam ho. Purani fazool CSS (~530 lines) hata di hai.
+  Theme (teal/aqua/gold) aur saara function waisa hi hai.

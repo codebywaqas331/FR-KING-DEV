@@ -13,8 +13,9 @@ import { SignalItem } from '../types.ts';
 import { parseTimerDurationMs, playSignalCatchNotification } from '../utils/marketSimulator.ts';
 import {
   checkRisk, loadRiskDay, loadRiskSettings, nextEntryTime, notifyAlert,
-  runSignalPipeline, saveRiskDay, settleOutcome, SIGNAL_STEPS,
+  runSignalPipeline, saveRiskDay, settleOutcome, shortNoTradeReason, SIGNAL_STEPS,
 } from '../utils/traderTools.ts';
+import { loadMarketContextEnabled } from '../utils/marketContext.ts';
 import {
   Zap,
   Clock,
@@ -104,6 +105,7 @@ export const DashboardView: React.FC = () => {
     Math.max(0, Math.ceil((readCooldownUntil() - Date.now()) / 1000)),
   );
   const [showPauseDialog, setShowPauseDialog] = useState<boolean>(() => readCooldownUntil() > 0);
+  const [noTradeReason, setNoTradeReason] = useState<string | null>(null);
   const [recordedSignalId, setRecordedSignalId] = useState<string | null>(() =>
     localStorage.getItem(RECORDED_SIGNAL_KEY),
   );
@@ -139,6 +141,13 @@ export const DashboardView: React.FC = () => {
     const interval = window.setInterval(updateCooldown, 1000);
     return () => window.clearInterval(interval);
   }, [cooldownUntil]);
+
+  useEffect(() => {
+    if (!noTradeReason) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setNoTradeReason(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [noTradeReason]);
 
   const handleModeChange = (newMode: 'live' | 'future') => {
     setMode(newMode);
@@ -180,6 +189,14 @@ export const DashboardView: React.FC = () => {
             }
             return { candles: data.candles, source: data.source };
           },
+          fetchMarketContext: loadMarketContextEnabled() ? async () => {
+            const res = await fetch(
+              `/api/public/market-context?pair=${encodeURIComponent(cleanPair)}&market=${marketType === 'Live Markets' ? 'live' : 'otc'}`,
+            );
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.ok) return null;
+            return data;
+          } : undefined,
           riskCheck: () => {
             const overrideStreak = Number(localStorage.getItem('frk_risk_override_streak'));
             return checkRisk(loadRiskSettings(), loadRiskDay(),
@@ -220,6 +237,7 @@ export const DashboardView: React.FC = () => {
             ? `${bt.wins}W/${bt.losses}L of ${bt.occurrences} similar setups${bt.winRate !== null ? ` (${bt.winRate}% historical)` : ''} — ${bt.verdict}`
             : bt.verdict,
           reasons: analysis.reasons,
+          marketContext: analysis.marketSummary,
           outcome: 'PENDING',
           candleTime: analysis.candleTime,
           dataAgeSeconds: analysis.dataAgeSeconds,
@@ -230,14 +248,24 @@ export const DashboardView: React.FC = () => {
         const day = loadRiskDay();
         day.signalsToday += 1;
         saveRiskDay(day);
-        setActiveSignal(newSig);
         setRecordedOutcome(null);
-        if (newSig.direction !== 'NO_TRADE') addSignal(newSig);
         playSignalCatchNotification();
-        notifyAlert('FR-KING signal ready', `${newSig.pair} ${newSig.direction} — entry ${formatTime(newSig.entry)}`);
         // Brief all-checks state so the completed 6 steps are visible.
         await new Promise((resolve) => setTimeout(resolve, 500));
-        if (!cancelled) setStage('result');
+        if (cancelled) return;
+        if (newSig.direction === 'NO_TRADE') {
+          // No big result card for NO TRADE: minimal popup only, then
+          // back to generate state. Not added to history, not a loss.
+          setActiveSignal(null);
+          setStage('idle');
+          setNoTradeReason(shortNoTradeReason(analysis));
+          notifyAlert('FR-KING', 'WAIT — NO TRADE. Trade after 15 minutes.');
+        } else {
+          setActiveSignal(newSig);
+          addSignal(newSig);
+          notifyAlert('FR-KING signal ready', `${newSig.pair} ${newSig.direction} — entry ${formatTime(newSig.entry)}`);
+          setStage('result');
+        }
       } catch (err) {
         if (cancelled) return;
         // Failed step stays marked error on the checklist briefly,
@@ -458,6 +486,23 @@ export const DashboardView: React.FC = () => {
                 KEEP 15-MINUTE PAUSE
               </button>
             </div>
+          </section>
+        </div>
+      )}
+      {noTradeReason && (
+        <div className="no-trade-overlay" onClick={() => setNoTradeReason(null)}>
+          <section
+            className="no-trade-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="no-trade-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="no-trade-title">⏸ WAIT — NO TRADE</h2>
+            <p>{noTradeReason}</p>
+            <button type="button" className="no-trade-ok" onClick={() => setNoTradeReason(null)} autoFocus>
+              OK
+            </button>
           </section>
         </div>
       )}
@@ -1104,7 +1149,7 @@ export const DashboardView: React.FC = () => {
         )}
 
         {/* RESULT STAGE */}
-        {stage === 'result' && activeSignal && (
+        {stage === 'result' && activeSignal && activeSignal.direction !== 'NO_TRADE' && (
           <div className="flex flex-col gap-3 animate-in fade-in zoom-in-95 duration-300">
             {/* Top Bar: Verification, Signal ID & Broker */}
             <div className="flex items-center justify-between bg-[var(--bg)]/90 border border-[var(--border)] rounded-xl px-3 py-2 text-xs">
@@ -1312,6 +1357,9 @@ export const DashboardView: React.FC = () => {
                   <ul className="text-[var(--text-muted)] mt-1 list-disc pl-4">
                     {activeSignal.reasons.map((r) => <li key={r}>{r}</li>)}
                   </ul>
+                )}
+                {activeSignal.marketContext && (
+                  <p className="text-white mt-1">Market: {activeSignal.marketContext}</p>
                 )}
                 <p className="text-[var(--text-muted)] mt-1">Source: {activeSignal.source} · Strike = latest closed candle{activeSignal.candleTime ? ` (${activeSignal.candleTime} UTC` : ''}{activeSignal.dataAgeSeconds !== undefined ? `, data ${activeSignal.dataAgeSeconds}s old)` : activeSignal.candleTime ? ')' : ''} · Entry on next candle boundary</p>
                 {activeSignal.outcome && activeSignal.outcome !== 'PENDING' && (

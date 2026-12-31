@@ -1,6 +1,7 @@
 // @ts-nocheck -- imported original app code, kept unchanged
 import React, { useState } from 'react';
 import { loadRiskDay, loadRiskSettings, saveRiskSettings } from '../utils/traderTools.ts';
+import { loadMarketContextEnabled, saveMarketContextEnabled } from '../utils/marketContext.ts';
 import { Shell } from './Shell';
 import { useBot } from '../context/BotContext';
 import { FAQ_ITEMS, WHATSAPP_URL, TELEGRAM_URL } from '../constants.ts';
@@ -28,6 +29,7 @@ export const MoreView: React.FC = () => {
 
   const [expandedFaq, setExpandedFaq] = useState<number | null>(null);
   const [risk, setRisk] = useState(loadRiskSettings);
+  const [marketContextOn, setMarketContextOn] = useState(loadMarketContextEnabled);
   const riskDay = loadRiskDay();
   const updateRisk = (patch) => {
     const next = { ...risk, ...patch };
@@ -145,6 +147,11 @@ export const MoreView: React.FC = () => {
             <div><strong>Max losses in a row</strong><small>Default 3</small></div>
             <input type="number" min="1" max="20" value={risk.maxConsecutiveLosses} style={{ width: 72 }}
               onChange={(e) => updateRisk({ maxConsecutiveLosses: Math.max(1, Number(e.target.value) || 1) })} />
+          </label>
+          <label className="link-row">
+            <div><strong>AI Market + News Analysis</strong><small>Whole-market + economic news check before every signal</small></div>
+            <input type="checkbox" checked={marketContextOn}
+              onChange={(e) => { setMarketContextOn(e.target.checked); saveMarketContextEnabled(e.target.checked); }} />
           </label>
           <button className="link-row w-full text-left bg-transparent border-0 cursor-pointer"
             onClick={() => { if (typeof Notification !== 'undefined') Notification.requestPermission(); }}>

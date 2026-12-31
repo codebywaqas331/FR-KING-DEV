@@ -43,6 +43,7 @@ export interface SignalItem {
   exitPrice?: string;
   candleTime?: string;
   dataAgeSeconds?: number;
+  marketContext?: string;
 }
 
 export interface AppConfig {

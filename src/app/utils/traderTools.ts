@@ -16,7 +16,7 @@ export interface Candle {
   high: number;
   low: number;
   close: number;
-  volume?: number;
+  volume?: number | undefined;
 }
 
 export type SetupKind =
@@ -40,6 +40,8 @@ export interface SignalAnalysis {
   candleTime: string;
   /** Seconds since the latest closed candle finished (set by pipeline). */
   dataAgeSeconds?: number;
+  /** Whole-market + news one-liner (set when context check ran). */
+  marketSummary?: string;
 }
 
 export interface BacktestResult {
@@ -534,6 +536,17 @@ export function finalizeSignal(
   };
 }
 
+/** One short line for the NO TRADE popup (guidance text only, no lock). */
+export function shortNoTradeReason(analysis: Pick<SignalAnalysis, 'setup' | 'reasons'>): string {
+  if (analysis.reasons.some((r) => r.includes('High-impact') && r.includes('news'))) return 'High-impact news soon. Trade after 15 minutes.';
+  if (analysis.reasons.some((r) => r.includes('Extreme market volatility'))) return 'Market too volatile. Trade after 15 minutes.';
+  if (analysis.reasons.some((r) => r.includes('Whole-market bias') && r.includes('NO TRADE'))) return 'Market against this trade. Trade after 15 minutes.';
+  if (analysis.reasons.some((r) => r.includes('CALL blocked'))) return 'Downtrend + overbought. Trade after 15 minutes.';
+  if (analysis.reasons.some((r) => r.includes('PUT blocked'))) return 'Uptrend + oversold. Trade after 15 minutes.';
+  if (analysis.setup === 'NONE') return 'No clear setup. Trade after 15 minutes.';
+  return 'Weak/conflicting indicators. Trade after 15 minutes.';
+}
+
 export interface PipelineInput {
   /** Step 1 fetch: returns raw candles + source label from the API. */
   fetchCandles: () => Promise<{ candles: Candle[]; source?: string }>;
@@ -542,6 +555,9 @@ export interface PipelineInput {
   requireFresh?: boolean;
   /** Risk-manager check run at finalize; BLOCK stops the signal. */
   riskCheck?: () => RiskVerdict;
+  /** Whole-market + news context, fetched during the trend step.
+   * Return null / throw = context unavailable (labelled, not blocking). */
+  fetchMarketContext?: () => Promise<import('./marketContext.ts').MarketContext | null>;
   onStep?: SignalStepCallback;
   /** Minimum checklist display per step, ms (readability only). */
   minStepMs?: number;
@@ -556,6 +572,7 @@ export interface PipelineResult {
   patterns: PatternResult;
   candles: Candle[];
   source?: string | undefined;
+  marketContext?: import('./marketContext.ts').MarketContext | null;
 }
 
 const yieldToUi = () => new Promise<void>((resolve) => {
@@ -608,8 +625,20 @@ export async function runSignalPipeline(input: PipelineInput): Promise<PipelineR
   const candles = scanned.candles;
   // 2. Analyzing Price Action
   const priceAction = await runStep('priceAction', () => analyzePriceAction(candles), (r) => r.reason);
-  // 3. Checking Market Trends
-  const trend = await runStep('trend', () => analyzeTrend(candles), (r) => r.reason);
+  // 3. Checking Market Trends (+ whole-market & news context)
+  let marketContext: import('./marketContext.ts').MarketContext | null = null;
+  const trend = await runStep('trend', async () => {
+    const t = analyzeTrend(candles);
+    if (input.fetchMarketContext) {
+      try { marketContext = await input.fetchMarketContext(); }
+      catch { marketContext = null; }
+    }
+    return t;
+  }, (r) => marketContext
+    ? `${r.reason} · Market: ${marketContext.summary}`
+    : input.fetchMarketContext
+      ? `${r.reason} · market/news check unavailable`
+      : r.reason);
   // 4. Detecting Patterns
   const patterns = await runStep('patterns', () => detectPatterns(candles),
     (r) => `${r.setup.replace(/_/g, ' ')} · RSI ${r.rsi.toFixed(0)} · Stoch %K ${r.stochK.toFixed(0)}`);
@@ -617,15 +646,19 @@ export async function runSignalPipeline(input: PipelineInput): Promise<PipelineR
   const backtest = await runStep('backtest', () => backtestRule(candles, input.expiryCandles),
     (r) => r.occurrences > 0 ? `${r.wins}W/${r.losses}L of ${r.occurrences} similar setups` : r.verdict);
   // 6. Finalizing Signal (+ risk PASS/BLOCK)
-  const analysis = await runStep('finalize', () => {
+  const analysis = await runStep('finalize', async () => {
     if (input.riskCheck) {
       const verdict = input.riskCheck();
       if (!verdict.pass) throw new Error(`RISK BLOCK: ${verdict.reasons.join(' · ')}`);
     }
-    const finalized = finalizeSignal(candles, priceAction, trend, patterns);
+    const base = finalizeSignal(candles, priceAction, trend, patterns);
+    const { applyMarketContext } = await import('./marketContext.ts');
+    const finalized = input.fetchMarketContext
+      ? applyMarketContext(base, marketContext)
+      : base;
     finalized.dataAgeSeconds = scanned.dataAgeSeconds;
     return finalized;
   }, (r) => `${r.direction === 'BUY' ? 'CALL' : r.direction === 'SELL' ? 'PUT' : 'NO TRADE'} · ${r.confidence}% indicator agreement`);
 
-  return { analysis, backtest, priceAction, trend, patterns, candles, source: scanned.source };
+  return { analysis, backtest, priceAction, trend, patterns, candles, source: scanned.source, marketContext };
 }

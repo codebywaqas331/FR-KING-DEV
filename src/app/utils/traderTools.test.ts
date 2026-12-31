@@ -129,7 +129,7 @@ describe('6-step signal pipeline', () => {
   });
 });
 
-import { finalizeSignal, normalizeCandles, settleOutcome } from './traderTools';
+import { finalizeSignal, normalizeCandles, settleOutcome, shortNoTradeReason } from './traderTools';
 
 describe('live-test fixes: freshness, strike, guard, settlement', () => {
   const start = Date.UTC(2026, 0, 1);
@@ -183,5 +183,15 @@ describe('live-test fixes: freshness, strike, guard, settlement', () => {
     expect(settleOutcome('SELL', 1.1, expiry, data)?.outcome).toBe('WIN');
     expect(settleOutcome('BUY', 1.099, expiry, data)?.outcome).toBe('REFUND');
     expect(settleOutcome('BUY', 1.1, start + 99 * 60000, data)).toBeNull();
+  });
+});
+
+describe('NO TRADE popup short reason', () => {
+  it('keeps popup text to one short line', () => {
+    expect(shortNoTradeReason({ setup: 'NONE', reasons: [] })).toBe('No clear setup. Trade after 15 minutes.');
+    expect(shortNoTradeReason({ setup: 'RANGE_BREAKOUT', reasons: ['Guard: CALL blocked — downtrend'] }))
+      .toBe('Downtrend + overbought. Trade after 15 minutes.');
+    expect(shortNoTradeReason({ setup: 'TREND_PULLBACK', reasons: ['Weak/conflicting indicators'] }))
+      .toBe('Weak/conflicting indicators. Trade after 15 minutes.');
   });
 });

@@ -1,4 +1,7 @@
 import { CURRENCY_PAIRS } from "@/app/constants";
+import {
+  analyzePairContext, buildMarketContext, MARKET_BASKET,
+} from "@/app/utils/marketContext";
 
 // Single API router mirroring the original Express backend (/api/*), backed by MySQL.
 const CORS = {
@@ -137,6 +140,113 @@ function aggregateCandles(
       }
       return candle;
     });
+}
+
+
+/** Fetch candles through the shared cache. Returns null on any failure
+ * (caller decides error vs graceful partial). Cache TTL: 1m = 15s
+ * (live strike safety), basket/context 5m = 120s to protect quota. */
+async function fetchCandlesCached(
+  symbol: string, interval: string, limit: number,
+): Promise<MarketCandle[] | null> {
+  const intervalConfig = CANDLE_INTERVALS[interval];
+  const apiKey = process.env["TWELVE_DATA_API_KEY"];
+  if (!intervalConfig || !apiKey) return null;
+  const cacheKey = `${symbol}:${interval}:${limit}`;
+  const cached = candleCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.candles;
+
+  const providerUrl = new URL("https://api.twelvedata.com/time_series");
+  providerUrl.searchParams.set("symbol", symbol);
+  providerUrl.searchParams.set("interval", intervalConfig.providerInterval);
+  providerUrl.searchParams.set("outputsize", String(Math.min(5000, limit * intervalConfig.factor)));
+  providerUrl.searchParams.set("timezone", "UTC");
+  providerUrl.searchParams.set("apikey", apiKey);
+  try {
+    const response = await fetch(providerUrl, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10000),
+    });
+    const payload = (await response.json()) as { values?: Array<Record<string, unknown>> };
+    if (!response.ok || !Array.isArray(payload.values)) return null;
+    const candles = payload.values
+      .map((value) => ({
+        datetime: String(value["datetime"] ?? ""),
+        open: Number(value["open"]),
+        high: Number(value["high"]),
+        low: Number(value["low"]),
+        close: Number(value["close"]),
+        volume:
+          value["volume"] !== undefined && value["volume"] !== null &&
+          String(value["volume"]).trim() !== "" && Number.isFinite(Number(value["volume"]))
+            ? Number(value["volume"]) : undefined,
+      }))
+      .filter((candle) =>
+        candle.datetime.length > 0 &&
+        !Number.isNaN(new Date(`${candle.datetime.replace(" ", "T")}Z`).getTime()) &&
+        [candle.open, candle.high, candle.low, candle.close].every(Number.isFinite))
+      .sort((a, b) => a.datetime.localeCompare(b.datetime))
+      .filter((candle, i, arr) => i === arr.length - 1 || arr[i + 1]?.datetime !== candle.datetime);
+    const chartCandles = aggregateCandles(candles, intervalConfig, limit);
+    if (chartCandles.length === 0) return null;
+    const cacheTtlMs = interval === "1m" ? 15000 : interval === "5m" ? 120000 : 60000;
+    candleCache.set(cacheKey, { candles: chartCandles, expiresAt: Date.now() + cacheTtlMs });
+    if (candleCache.size > 64) {
+      const oldestKey = candleCache.keys().next().value;
+      if (oldestKey) candleCache.delete(oldestKey);
+    }
+    return chartCandles;
+  } catch {
+    return null;
+  }
+}
+
+let newsCache: { expiresAt: number; raw: unknown } | null = null;
+
+/** ForexFactory weekly calendar (free, no key). Cached 30 min.
+ * Returns null when unavailable — caller labels it, never invents. */
+async function fetchNewsCalendar(): Promise<unknown | null> {
+  if (newsCache && newsCache.expiresAt > Date.now()) return newsCache.raw;
+  try {
+    const response = await fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json", {
+      headers: { Accept: "application/json", "User-Agent": "FR-KING-Terminal/1.0" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return null;
+    const raw = await response.json();
+    if (!Array.isArray(raw)) return null;
+    newsCache = { raw, expiresAt: Date.now() + 30 * 60000 };
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+/** GET /api/public/market-context?pair=EUR/USD&market=live
+ * Whole-market basket analysis + economic news check, run before
+ * signal generation. Basket uses 5m candles cached 120s shared
+ * across users (7 pairs max per refresh) to protect Twelve quota. */
+async function getMarketContext(request: Request) {
+  const url = new URL(request.url);
+  const pair = (url.searchParams.get("pair") ?? "EUR/USD").replace(/\s*\(OTC\)/i, "").trim().toUpperCase();
+  if (!CURRENCY_PAIRS.includes(pair)) {
+    return json({ ok: false, error: "Unsupported forex pair." }, 400);
+  }
+  if (!process.env["TWELVE_DATA_API_KEY"]) {
+    return json({ ok: false, error: "Twelve Data API key is not configured on the server." }, 503);
+  }
+  const [basketCandles, newsRaw] = await Promise.all([
+    Promise.all(MARKET_BASKET.map(async (symbol) => {
+      const candles = await fetchCandlesCached(symbol, "5m", 60);
+      return candles ? analyzePairContext(symbol, candles) : null;
+    })),
+    fetchNewsCalendar(),
+  ]);
+  const basket = basketCandles.filter((c) => c !== null);
+  if (basket.length < 3) {
+    return json({ ok: false, error: "Market context unavailable (basket data missing)." }, 502);
+  }
+  return json(buildMarketContext({ pair, basket, newsRaw, nowMs: Date.now() }));
 }
 
 async function getMarketCandles(request: Request) {
@@ -327,6 +437,13 @@ async function createLicense(db: any, i: any) {
 }
 
 async function handle(request: Request, path: string) {
+  if (path === "market-context") {
+    if (request.method !== "GET") {
+      return json({ ok: false, error: "Method not allowed." }, 405);
+    }
+    return getMarketContext(request);
+  }
+
   if (path === "market/candles") {
     if (request.method !== "GET") {
       return json({ ok: false, error: "Method not allowed." }, 405);
