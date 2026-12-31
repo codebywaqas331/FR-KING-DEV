@@ -128,3 +128,60 @@ describe('6-step signal pipeline', () => {
     expect(events.at(-1)).toBe('finalize:error');
   });
 });
+
+import { finalizeSignal, normalizeCandles, settleOutcome } from './traderTools';
+
+describe('live-test fixes: freshness, strike, guard, settlement', () => {
+  const start = Date.UTC(2026, 0, 1);
+  it('rejects stale live data (>150s since latest close)', async () => {
+    const data = candles(uptrend, start);
+    const staleNow = start + 80 * 60000 + 200000;
+    await expect(runSignalPipeline({
+      fetchCandles: async () => ({ candles: data }),
+      expiryCandles: 1, minStepMs: 0, requireFresh: true, nowMs: () => staleNow,
+    })).rejects.toMatchObject({ step: 'scanning' });
+  });
+  it('unsorted/duplicated candles: strike equals latest close', async () => {
+    const data = candles(uptrend, start);
+    const shuffled = [...data].reverse();
+    shuffled.push({ ...data[10]!, close: 9.9999 }); // duplicate old ts, must not win
+    const normalized = normalizeCandles(shuffled);
+    expect(normalized.at(-1)?.close).toBe(data.at(-1)?.close);
+    const result = await runSignalPipeline({
+      fetchCandles: async () => ({ candles: shuffled }),
+      expiryCandles: 1, minStepMs: 0, requireFresh: true,
+      nowMs: () => start + 80 * 60000,
+    });
+    expect(result.analysis.lastClose).toBe(data.at(-1)?.close);
+    expect(result.analysis.dataAgeSeconds).toBe(0);
+  });
+  it('guard blocks CALL in downtrend + MA 0/10 + Stochastic 92 (live-test scenario)', () => {
+    const data = candles(uptrend, start);
+    const analysis = finalizeSignal(
+      data,
+      { rangeHigh: 1.14, rangeLow: 1.1, rangePositionPct: 92, momentumPct: 0.115, bodyRatio: 0.64, bias: 1, reason: 'pa' },
+      { direction: 'DOWN', ema20: 1.05, ema50: 1.06, buyVotes: 0, maVote: '0/10', score: -1, reason: 'downtrend' },
+      { setup: 'RANGE_BREAKOUT', bias: 1, rsi: 56.9, macd: 0.00008, stochK: 92.3, score: 3.5, reasons: ['breakout'] },
+    );
+    expect(analysis.direction).toBe('NO_TRADE');
+    expect(analysis.reasons.join(' ')).toMatch(/Guard: CALL blocked/);
+  });
+  it('guard blocks PUT in uptrend + oversold', () => {
+    const data = candles(uptrend, start);
+    const analysis = finalizeSignal(
+      data,
+      { rangeHigh: 1.14, rangeLow: 1.1, rangePositionPct: 8, momentumPct: -0.1, bodyRatio: 0.6, bias: -1, reason: 'pa' },
+      { direction: 'UP', ema20: 1.07, ema50: 1.06, buyVotes: 10, maVote: '10/10', score: 1, reason: 'uptrend' },
+      { setup: 'RANGE_BREAKOUT', bias: -1, rsi: 43, macd: -0.00008, stochK: 8, score: -3.5, reasons: ['breakdown'] },
+    );
+    expect(analysis.direction).toBe('NO_TRADE');
+  });
+  it('settles WIN/LOSS/REFUND from expiry candle, null when unavailable', () => {
+    const data = candles([1.1, 1.101, 1.099, 1.1], start);
+    const expiry = start + 3 * 60000;
+    expect(settleOutcome('BUY', 1.1, expiry, data)?.outcome).toBe('LOSS');
+    expect(settleOutcome('SELL', 1.1, expiry, data)?.outcome).toBe('WIN');
+    expect(settleOutcome('BUY', 1.099, expiry, data)?.outcome).toBe('REFUND');
+    expect(settleOutcome('BUY', 1.1, start + 99 * 60000, data)).toBeNull();
+  });
+});

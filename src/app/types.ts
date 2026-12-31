@@ -39,6 +39,10 @@ export interface SignalItem {
   backtest?: string;
   reasons?: string[];
   source?: string;
+  outcome?: 'WIN' | 'LOSS' | 'REFUND' | 'PENDING';
+  exitPrice?: string;
+  candleTime?: string;
+  dataAgeSeconds?: number;
 }
 
 export interface AppConfig {

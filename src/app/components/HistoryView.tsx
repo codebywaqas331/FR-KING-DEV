@@ -9,9 +9,8 @@ export const HistoryView: React.FC = () => {
   const { signals, clearSignals } = useBot();
 
   const total = signals.length;
-  // Calculate simulated win count
-  const wins = signals.filter((_, idx) => idx % 4 !== 0).length;
-  const losses = total - wins;
+  const wins = signals.filter((s) => s.outcome === 'WIN').length;
+  const losses = signals.filter((s) => s.outcome === 'LOSS').length;
 
   return (
     <Shell>
@@ -70,7 +69,7 @@ export const HistoryView: React.FC = () => {
                 <div>
                   <strong>{sig.pair}</strong>
                   <small>
-                    {sig.id} · {sig.timer} {sig.strikePrice ? `· @${sig.strikePrice}` : ''} · {sig.accuracy || '98.6%'}
+                    {sig.id} · {sig.timer} {sig.strikePrice ? `· @${sig.strikePrice}` : ''} · {sig.confidence || sig.accuracy || '—'}{sig.outcome ? ` · ${sig.outcome}` : ''}
                   </small>
                 </div>
                 <time>
@@ -83,7 +82,7 @@ export const HistoryView: React.FC = () => {
         )}
 
         <p className="signal-note">
-          Session logs stored locally & database · Original bot simulation values
+          Session logs stored locally & database · Outcomes settled against real candles
         </p>
       </section>
     </Shell>

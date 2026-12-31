@@ -14,8 +14,10 @@ export const CURRENCY_PAIRS = [
 
 export const OTC_PAIRS = CURRENCY_PAIRS.map((p) => `${p} (OTC)`);
 
+// Sub-minute expiries removed: analysis + entry wait makes them
+// unusable and misleading. 1 minute is the minimum/default.
 export const LIVE_TIMERS = [
-  '5 Seconds', '10 Seconds', '15 Seconds', '30 Seconds', '45 Seconds', '1 Minute'
+  '1 Minute', '2 Minutes', '3 Minutes', '5 Minutes'
 ];
 
 export const FUTURE_TIMERS = [
@@ -30,7 +32,7 @@ export const PLAN_DURATIONS = [
 export const FAQ_ITEMS = [
   {
     q: 'What is FR Jenu Bot?',
-    a: 'FR Jenu Bot is an AI-powered signal terminal for Quotex OTC and live markets, providing high-accuracy BUY/SELL signals with live and future modes.',
+    a: 'FR Jenu Bot is an AI-powered signal terminal for Quotex OTC and live markets, providing real-candle BUY/SELL signals with honest backtest odds (no accuracy is guaranteed) with live and future modes.',
   },
   {
     q: 'How do I activate my license?',

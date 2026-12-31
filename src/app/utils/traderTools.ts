@@ -38,6 +38,8 @@ export interface SignalAnalysis {
   reasons: string[];
   lastClose: number;
   candleTime: string;
+  /** Seconds since the latest closed candle finished (set by pipeline). */
+  dataAgeSeconds?: number;
 }
 
 export interface BacktestResult {
@@ -48,6 +50,27 @@ export interface BacktestResult {
   /** Honest historical win rate %, null when no occurrences. */
   winRate: number | null;
   verdict: string;
+}
+
+/** Parse a candle datetime as UTC ms. Twelve Data returns UTC when
+ * timezone=UTC is requested; strings may be "YYYY-MM-DD HH:mm:ss". */
+export function candleTimeMs(datetime: string): number {
+  const normalized = datetime.includes('T') ? datetime : datetime.replace(' ', 'T');
+  return new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}Z`).getTime();
+}
+
+/** Sort ascending by time and dedupe (keep last per timestamp).
+ * Provider order must never be trusted: an unsorted/duplicated feed
+ * previously let an older candle pose as the latest close (stale strike). */
+export function normalizeCandles(candles: Candle[]): Candle[] {
+  const byTime = new Map<number, Candle>();
+  for (const c of candles) {
+    const t = candleTimeMs(c.datetime);
+    if (!Number.isFinite(t)) continue;
+    if (![c.open, c.high, c.low, c.close].every(Number.isFinite)) continue;
+    byTime.set(t, c);
+  }
+  return [...byTime.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
 }
 
 export function sma(values: number[], period: number): number | null {
@@ -169,8 +192,18 @@ export function analyzeCandles(candles: Candle[]): SignalAnalysis {
   }
   const maVote = score >= 0 ? `${buyVotes}/10` : `${10 - buyVotes}/10`;
 
-  const direction: SignalAnalysis['direction'] =
+  let direction: SignalAnalysis['direction'] =
     setup === 'NONE' || Math.abs(score) < 2 ? 'NO_TRADE' : score > 0 ? 'BUY' : 'SELL';
+  // Direction sanity guard: never CALL into a strong downtrend with
+  // overbought stochastic (live-test failure), mirror for PUT.
+  if (direction === 'BUY' && ema20 < ema50 && buyVotes <= 2 && k > 85) {
+    direction = 'NO_TRADE';
+    reasons.push(`Guard: CALL blocked — downtrend, MA consensus ${buyVotes}/10, Stochastic %K ${k.toFixed(0)} overbought`);
+  }
+  if (direction === 'SELL' && ema20 > ema50 && buyVotes >= 8 && k < 15) {
+    direction = 'NO_TRADE';
+    reasons.push(`Guard: PUT blocked — uptrend, MA consensus ${buyVotes}/10, Stochastic %K ${k.toFixed(0)} oversold`);
+  }
   const confidence = Math.min(78, Math.max(50, Math.round(50 + Math.abs(score) * 6)));
   if (direction === 'NO_TRADE') reasons.push('Weak/conflicting indicators — NO TRADE, wait for a setup');
 
@@ -220,10 +253,26 @@ export function nextEntryTime(nowMs: number, minLeadSeconds = 25): { entryMs: nu
 
 /** Drop the still-forming last candle (its minute has not closed). */
 export function closedCandlesOnly(candles: Candle[], nowMs: number): Candle[] {
-  return candles.filter((c) => {
-    const t = new Date(`${c.datetime.replace(' ', 'T')}Z`).getTime();
-    return Number.isFinite(t) && t + 60000 <= nowMs;
-  });
+  return normalizeCandles(candles).filter((c) => candleTimeMs(c.datetime) + 60000 <= nowMs);
+}
+
+/** Settle a signal against real candles at/after expiry. Returns null
+ * when no candle closing at/after expiry is available yet — the caller
+ * must show "result pending", never invent an outcome. */
+export function settleOutcome(
+  direction: 'BUY' | 'SELL' | 'NO_TRADE',
+  strikePrice: number,
+  expiryMs: number,
+  candles: Candle[],
+): { outcome: 'WIN' | 'LOSS' | 'REFUND'; exitPrice: number; exitCandleTime: string } | null {
+  if (direction === 'NO_TRADE' || !Number.isFinite(strikePrice)) return null;
+  const sorted = normalizeCandles(candles);
+  const exit = sorted.find((c) => candleTimeMs(c.datetime) + 60000 >= expiryMs);
+  if (!exit) return null;
+  if (exit.close === strikePrice)
+    return { outcome: 'REFUND', exitPrice: exit.close, exitCandleTime: exit.datetime };
+  const won = direction === 'BUY' ? exit.close > strikePrice : exit.close < strikePrice;
+  return { outcome: won ? 'WIN' : 'LOSS', exitPrice: exit.close, exitCandleTime: exit.datetime };
 }
 
 /* ---------------- Risk manager (trader-risk adapted) ---------------- */
@@ -464,10 +513,19 @@ export function finalizeSignal(
 ): SignalAnalysis {
   const last = candles[candles.length - 1]!;
   const score = patterns.score + trend.score;
-  const direction: SignalAnalysis['direction'] =
+  let direction: SignalAnalysis['direction'] =
     patterns.setup === 'NONE' || Math.abs(score) < 2 ? 'NO_TRADE' : score > 0 ? 'BUY' : 'SELL';
+  const guardReasons: string[] = [];
+  if (direction === 'BUY' && trend.ema20 < trend.ema50 && trend.buyVotes <= 2 && patterns.stochK > 85) {
+    direction = 'NO_TRADE';
+    guardReasons.push(`Guard: CALL blocked — downtrend, MA consensus ${trend.buyVotes}/10, Stochastic %K ${patterns.stochK.toFixed(0)} overbought`);
+  }
+  if (direction === 'SELL' && trend.ema20 > trend.ema50 && trend.buyVotes >= 8 && patterns.stochK < 15) {
+    direction = 'NO_TRADE';
+    guardReasons.push(`Guard: PUT blocked — uptrend, MA consensus ${trend.buyVotes}/10, Stochastic %K ${patterns.stochK.toFixed(0)} oversold`);
+  }
   const confidence = Math.min(78, Math.max(50, Math.round(50 + Math.abs(score) * 6)));
-  const reasons = [priceAction.reason, trend.reason, ...patterns.reasons];
+  const reasons = [priceAction.reason, trend.reason, ...patterns.reasons, ...guardReasons];
   if (direction === 'NO_TRADE') reasons.push('Weak/conflicting indicators — NO TRADE, wait for a setup');
   return {
     direction, setup: patterns.setup, confidence,
@@ -536,11 +594,16 @@ export async function runSignalPipeline(input: PipelineInput): Promise<PipelineR
     const closed = closedCandlesOnly(raw, now());
     if (closed.length < 60)
       throw new Error('Not enough closed candles (market may be closed). No signal generated.');
-    const lastTime = new Date(`${closed[closed.length - 1]!.datetime.replace(' ', 'T')}Z`).getTime();
-    if (input.requireFresh && now() - lastTime > 5 * 60000)
-      throw new Error('Market data is stale (market closed?). No signal generated.');
-    return { candles: closed, source };
-  }, (r) => `${r.candles.length} closed candles${r.source ? ` · ${r.source}` : ''}`);
+    const lastCandle = closed[closed.length - 1]!;
+    const lastCloseMs = candleTimeMs(lastCandle.datetime) + 60000;
+    const dataAgeSeconds = Math.max(0, Math.round((now() - lastCloseMs) / 1000));
+    // Live signals must use a just-closed candle. The old 5-minute
+    // window (plus a 60s server cache) let a strike minutes away from
+    // the chart through on the live test.
+    if (input.requireFresh && dataAgeSeconds > 150)
+      throw new Error(`Market data is stale (latest closed candle ${dataAgeSeconds}s old). No signal generated.`);
+    return { candles: closed, source, dataAgeSeconds };
+  }, (r) => `${r.candles.length} closed candles · data ${r.dataAgeSeconds}s old${r.source ? ` · ${r.source}` : ''}`);
 
   const candles = scanned.candles;
   // 2. Analyzing Price Action
@@ -559,7 +622,9 @@ export async function runSignalPipeline(input: PipelineInput): Promise<PipelineR
       const verdict = input.riskCheck();
       if (!verdict.pass) throw new Error(`RISK BLOCK: ${verdict.reasons.join(' · ')}`);
     }
-    return finalizeSignal(candles, priceAction, trend, patterns);
+    const finalized = finalizeSignal(candles, priceAction, trend, patterns);
+    finalized.dataAgeSeconds = scanned.dataAgeSeconds;
+    return finalized;
   }, (r) => `${r.direction === 'BUY' ? 'CALL' : r.direction === 'SELL' ? 'PUT' : 'NO TRADE'} · ${r.confidence}% indicator agreement`);
 
   return { analysis, backtest, priceAction, trend, patterns, candles, source: scanned.source };

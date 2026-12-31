@@ -115,3 +115,46 @@ karta hai, sirf animation nahi hai; step complete hone par us ka
 result bhi likha ata hai. Agar kisi step par data na mile ya risk
 limit block kare, to wahi step red error dikhata hai aur signal
 nahi banta — fake signal kabhi nahi ayega.
+
+## FIXES — live-test issues (2026-12-31)
+Root cause of the stale strike: the freshness window allowed a latest
+closed candle up to 5 minutes old, the server cached 1m candles for
+60s, and candle order from the provider was trusted. Combined, a
+strike minutes away from the chart could pass as "live".
+1. Freshness: Live signals now reject data whose latest closed candle
+   finished >150s ago (clear error, no signal). Server 1m cache cut
+   to 15s; candles sorted + deduped server- and client-side; strike =
+   latest closed candle close, with candle time + data age on the card.
+2. Direction guard: CALL blocked (NO TRADE) in strong downtrend
+   (EMA20<EMA50, MA consensus ≤2/10) with Stochastic >85; mirror PUT.
+3. "98% Accuracy" / "High Accuracy" claims removed → "Real-Time
+   Signals · Honest Backtest Odds". Performance/History fake rates
+   replaced with tracked outcomes only.
+4. Labels: Live Markets signal no longer tagged "Quotex OTC"; OTC
+   shows "OTC · underlying data".
+5. Expiry: sub-minute timers removed; 1/2/3/5 minutes, default 1.
+   Countdown label shows entry wait vs expiry.
+6. Outcome: after expiry the signal auto-settles WIN/LOSS/REFUND
+   against real candles (history + loss-streak/risk counters);
+   unavailable data = "result pending", never invented.
+7. 6-step checklist verified in this code (pipeline states drive UI);
+   AI Analysis nav now scrolls to the signal generator/checklist.
+
+### Roman Urdu summary
+Strike purani candle se aa rahi thi kyunke stale data 5 minute tak
+allow tha aur cache 60 second ka tha. Ab data 150 second se purana ho
+to signal nahi banega, strike latest closed candle ki hogi aur card
+par data ki age bhi likhi ayegi. Ulti direction wala CALL/PUT guard
+se NO TRADE ho jayega. 98% accuracy wala dawa hata diya hai. Expiry
+ab kam se kam 1 minute hai. Expiry ke baad result khud WIN/LOSS
+record hoga asal candles se.
+
+### Deploy / GitHub note
+The deployed hostingersite build is OLDER than this zip — deploy THIS
+zip (set env vars in Hostinger yourself, build/start, check
+/api/public/health, then generate a Live EUR/USD signal and compare
+strike vs chart). GitHub repo codebywaqas331/FR-KING-DEV was not
+publicly accessible from here (clone asked for credentials), so
+nothing was pushed. To update the repo: upload this zip's contents
+to the repo yourself, or add a collaborator / use a secure token
+flow — never share password/token in chat.

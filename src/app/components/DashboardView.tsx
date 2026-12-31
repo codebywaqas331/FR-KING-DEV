@@ -13,7 +13,7 @@ import { SignalItem } from '../types.ts';
 import { parseTimerDurationMs, playSignalCatchNotification } from '../utils/marketSimulator.ts';
 import {
   checkRisk, loadRiskDay, loadRiskSettings, nextEntryTime, notifyAlert,
-  runSignalPipeline, saveRiskDay, SIGNAL_STEPS,
+  runSignalPipeline, saveRiskDay, settleOutcome, SIGNAL_STEPS,
 } from '../utils/traderTools.ts';
 import {
   Zap,
@@ -74,7 +74,7 @@ const formatCooldown = (seconds: number) =>
   `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
 
 export const DashboardView: React.FC = () => {
-  const { addSignal, navigateTo, signals } = useBot();
+  const { addSignal, updateSignal, navigateTo, signals } = useBot();
 
   const [marketType, setMarketType] = useState<'OTC Markets' | 'Live Markets'>('OTC Markets');
   const [selectedPair, setSelectedPair] = useState<string>(OTC_PAIRS[0]);
@@ -220,6 +220,9 @@ export const DashboardView: React.FC = () => {
             ? `${bt.wins}W/${bt.losses}L of ${bt.occurrences} similar setups${bt.winRate !== null ? ` (${bt.winRate}% historical)` : ''} — ${bt.verdict}`
             : bt.verdict,
           reasons: analysis.reasons,
+          outcome: 'PENDING',
+          candleTime: analysis.candleTime,
+          dataAgeSeconds: analysis.dataAgeSeconds,
           source: marketType === 'OTC Markets'
             ? `${result.source || 'Market data'} underlying pair (not exact Quotex OTC price)`
             : `${result.source || 'Market data'} live market`,
@@ -275,6 +278,42 @@ export const DashboardView: React.FC = () => {
     const interval = window.setInterval(checkTimer, 1000);
     return () => window.clearInterval(interval);
   }, [stage, activeSignal]);
+
+  // Auto-settle outcome after expiry against real candles. Never invent:
+  // if the expiry candle is not available yet, stay PENDING and retry.
+  useEffect(() => {
+    if (stage !== 'result' || !activeSignal || !isTradeExpired) return;
+    if (activeSignal.direction === 'NO_TRADE') return;
+    if (activeSignal.outcome && activeSignal.outcome !== 'PENDING') return;
+    let cancelled = false;
+    const settle = async () => {
+      try {
+        const cleanPair = activeSignal.pair.replace(/\s*\(OTC\)/i, '').trim();
+        const res = await fetch(
+          `/api/public/market/candles?symbol=${encodeURIComponent(cleanPair)}&interval=1m&limit=60`,
+        );
+        const data = await res.json().catch(() => ({}));
+        if (cancelled || !res.ok || !data.ok || !Array.isArray(data.candles)) return;
+        const settled = settleOutcome(
+          activeSignal.direction,
+          Number(activeSignal.strikePrice),
+          new Date(activeSignal.expiry).getTime(),
+          data.candles,
+        );
+        if (!settled || cancelled) return;
+        const decimals = cleanPair.includes('JPY') ? 3 : 5;
+        const patch = { outcome: settled.outcome, exitPrice: settled.exitPrice.toFixed(decimals) };
+        setActiveSignal((prev) => (prev && prev.id === activeSignal.id ? { ...prev, ...patch } : prev));
+        updateSignal(activeSignal.id, patch);
+        if (settled.outcome === 'WIN') handleRecordOutcome('win');
+        else if (settled.outcome === 'LOSS') handleRecordOutcome('loss');
+      } catch { /* stays PENDING; retry interval below */ }
+    };
+    settle();
+    const retry = window.setInterval(settle, 30000);
+    return () => { cancelled = true; window.clearInterval(retry); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, activeSignal?.id, activeSignal?.outcome, isTradeExpired]);
 
   const handleStartGenerate = () => {
     if (Date.now() < cooldownUntil) {
@@ -434,7 +473,7 @@ export const DashboardView: React.FC = () => {
               GENERATE <span>SIGNALS</span>
             </h2>
             <p className="terminal-subtitle">
-              AI Analyzed High Accuracy Trading Signals
+              Real-Time Signals · Honest Backtest Odds
             </p>
 
             {/* Signal Modes: Live vs Future */}
@@ -598,7 +637,7 @@ export const DashboardView: React.FC = () => {
               <div className="metric">
                 <Clock />
                 <small>AVG TIME</small>
-                <strong>00:45</strong>
+                <strong>~00:02</strong>
               </div>
               <div className="metric">
                 <Activity />
@@ -1079,7 +1118,11 @@ export const DashboardView: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-muted)]">
-                <span className="bg-[var(--surface-1)] px-1.5 py-0.5 rounded border border-[var(--border)]">Quotex OTC</span>
+                {activeSignal.market === 'OTC Markets' ? (
+                  <span className="bg-[var(--surface-1)] px-1.5 py-0.5 rounded border border-[var(--border)]">OTC · underlying data</span>
+                ) : (
+                  <span className="bg-[var(--surface-1)] px-1.5 py-0.5 rounded border border-[var(--border)]">Live Market</span>
+                )}
                 <span className="text-[var(--primary)] font-bold">{activeSignal.id}</span>
               </div>
             </div>
@@ -1188,7 +1231,7 @@ export const DashboardView: React.FC = () => {
                     {isTradeExpired ? (
                       <span className="text-[var(--buy)] font-bold">SIGNAL TIME COMPLETED</span>
                     ) : (
-                      <span>TRADE EXPIRY COUNTDOWN</span>
+                      <span>{Date.now() < new Date(activeSignal.entry).getTime() ? 'ENTRY IN / EXPIRY COUNTDOWN' : 'EXPIRY COUNTDOWN'}</span>
                     )}
                   </span>
                   <span className="font-mono font-bold text-white text-xs">
@@ -1270,7 +1313,13 @@ export const DashboardView: React.FC = () => {
                     {activeSignal.reasons.map((r) => <li key={r}>{r}</li>)}
                   </ul>
                 )}
-                <p className="text-[var(--text-muted)] mt-1">Source: {activeSignal.source} · Entry on next candle boundary (closed-candle confirmation)</p>
+                <p className="text-[var(--text-muted)] mt-1">Source: {activeSignal.source} · Strike = latest closed candle{activeSignal.candleTime ? ` (${activeSignal.candleTime} UTC` : ''}{activeSignal.dataAgeSeconds !== undefined ? `, data ${activeSignal.dataAgeSeconds}s old)` : activeSignal.candleTime ? ')' : ''} · Entry on next candle boundary</p>
+                {activeSignal.outcome && activeSignal.outcome !== 'PENDING' && (
+                  <p className="text-white mt-1">Result: {activeSignal.outcome}{activeSignal.exitPrice ? ` · exit ${activeSignal.exitPrice}` : ''}</p>
+                )}
+                {isTradeExpired && (!activeSignal.outcome || activeSignal.outcome === 'PENDING') && activeSignal.direction !== 'NO_TRADE' && (
+                  <p className="text-[var(--warning)] mt-1">Result pending — settling against real candles…</p>
+                )}
               </div>
             )}
 

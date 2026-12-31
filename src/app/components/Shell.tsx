@@ -127,7 +127,7 @@ export const Shell: React.FC<ShellProps> = ({ children, showDashboardHeader = fa
               <History size={18} /><span>Notifications & History</span>
               {signals.length > 0 && <small className="sidebar-count">{signals.length}</small>}
             </button>
-            <button type="button" onClick={() => goToDashboardTarget('market-chart')}>
+            <button type="button" onClick={() => goToDashboardTarget('signal-generator')}>
               <Brain size={18} /><span>AI Analysis</span>
             </button>
             <button

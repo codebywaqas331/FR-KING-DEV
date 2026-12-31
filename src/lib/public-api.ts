@@ -159,7 +159,10 @@ async function getMarketCandles(request: Request) {
   const cacheKey = `${symbol}:${interval}:${limit}`;
   const cached = candleCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    return json({ ok: true, symbol, interval, source: "Twelve Data", candles: cached.candles });
+    return json({
+      ok: true, symbol, interval, source: "Twelve Data", candles: cached.candles,
+      latestCandleTime: cached.candles.at(-1)?.datetime ?? null, cached: true,
+    });
   }
 
   const providerUrl = new URL("https://api.twelvedata.com/time_series");
@@ -209,20 +212,29 @@ async function getMarketCandles(request: Request) {
           !Number.isNaN(new Date(`${candle.datetime.replace(" ", "T")}Z`).getTime()) &&
           [candle.open, candle.high, candle.low, candle.close].every(Number.isFinite),
       )
-      .reverse();
+      // Never trust provider order: sort ascending, dedupe by time
+      // (keep last). An unsorted feed made an older candle look latest.
+      .sort((a, b) => a.datetime.localeCompare(b.datetime))
+      .filter((candle, i, arr) => i === arr.length - 1 || arr[i + 1]?.datetime !== candle.datetime);
 
     const chartCandles = aggregateCandles(candles, intervalConfig, limit);
     if (chartCandles.length === 0) {
       return json({ ok: false, error: "No forex candles are available for this pair." }, 502);
     }
 
-    candleCache.set(cacheKey, { candles: chartCandles, expiresAt: Date.now() + 60000 });
+    // 1m candles feed live signals: cache only 15s so a strike can
+    // never be built on minutes-old data. Longer intervals change slowly.
+    const cacheTtlMs = interval === "1m" ? 15000 : 60000;
+    candleCache.set(cacheKey, { candles: chartCandles, expiresAt: Date.now() + cacheTtlMs });
     if (candleCache.size > 64) {
       const oldestKey = candleCache.keys().next().value;
       if (oldestKey) candleCache.delete(oldestKey);
     }
 
-    return json({ ok: true, symbol, interval, source: "Twelve Data", candles: chartCandles });
+    return json({
+      ok: true, symbol, interval, source: "Twelve Data", candles: chartCandles,
+      latestCandleTime: chartCandles.at(-1)?.datetime ?? null, cached: false,
+    });
   } catch {
     return json({ ok: false, error: "Unable to reach the market data provider." }, 502);
   }

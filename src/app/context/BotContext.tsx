@@ -13,6 +13,7 @@ interface BotContextType {
   deviceId: string;
   signals: SignalItem[];
   addSignal: (signal: SignalItem) => void;
+  updateSignal: (id: string, patch: Partial<SignalItem>) => void;
   clearSignals: () => void;
   activateKey: (key: string, details?: LicenseDetails) => void;
   deactivateKey: () => void;
@@ -217,6 +218,14 @@ export const BotProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }).catch(() => {});
   };
 
+  const updateSignal = (id: string, patch: Partial<SignalItem>) => {
+    setSignals((prev) => {
+      const updated = prev.map((s) => (s.id === id ? { ...s, ...patch } : s));
+      try { localStorage.setItem('frk_signals', JSON.stringify(updated)); } catch {}
+      return updated;
+    });
+  };
+
   const clearSignals = () => {
     setSignals([]);
     try {
@@ -252,6 +261,7 @@ export const BotProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         deviceId,
         signals,
         addSignal,
+        updateSignal,
         clearSignals,
         activateKey,
         deactivateKey,

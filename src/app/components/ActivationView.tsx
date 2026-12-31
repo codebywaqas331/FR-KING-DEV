@@ -370,7 +370,7 @@ export const ActivationView: React.FC = () => {
             </div>
             <div className="activation-feature">
               <Zap aria-hidden="true" />
-              <span>High Accuracy</span>
+              <span>Honest Backtest<br />Odds</span>
             </div>
             <div className="activation-feature">
               <Headphones aria-hidden="true" />
